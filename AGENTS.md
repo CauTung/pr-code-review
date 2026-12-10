@@ -1,0 +1,44 @@
+# AGENTS.md — Contributor & AI Maintainer Guide (`pr-code-review`)
+
+> **Scope Notice:** This file governs modifications to the **`pr-code-review` skill repository** itself.
+
+---
+
+## 1. Repository Map
+
+- [SKILL.md](SKILL.md): Main AI agent workflow and Senior Tech Lead review gates.
+- [skill.json](skill.json): Skill manifest, runtime requirements, and CLI tool index.
+- [config/local.example.json](config/local.example.json): Template for machine-local overrides (copy to gitignored `config/local.json`).
+- `references/`: [platform_lenses.md](references/platform_lenses.md), [review_checklist.md](references/review_checklist.md), and [comment_templates.md](references/comment_templates.md).
+- `scripts/`: Core CLI & modules ([cr.py](scripts/cr.py), [env_paths.py](scripts/env_paths.py), [repo_resolver.py](scripts/repo_resolver.py), [context_radar.py](scripts/context_radar.py), [diff_risk_audit.py](scripts/diff_risk_audit.py), [worktree_verify.py](scripts/worktree_verify.py), [gitlab_cdp.py](scripts/gitlab_cdp.py), [clickup_bridge.py](scripts/clickup_bridge.py)).
+- [tests/test_cr.py](tests/test_cr.py): Unit and integration test suite.
+
+---
+
+## 2. Mandatory Invariants
+
+1. **Zero Hardcoded Machine / Agency / Project Strings:** Never commit user-specific paths, static credentials, internal agency identifiers, or client project strings anywhere in the repository (`test_zero_hardcoded_machine_or_project_strings` enforces this). Use relative Markdown links (`./...` or relative paths).
+2. **Stdlib-Only Core Scripts:** Keep all Python scripts in `scripts/` compatible with Python 3.10+ standard library only (Chrome/Chromium is optional for headless raw CDP GitLab automation).
+3. **Merge & Branch Safety Defaults:** Preserve `--expect-sha` locking and explicit pre-merge unchecking of `Delete source branch` (`remove_source_branch=false`, `should_remove_source_branch=false`) unless explicitly requested otherwise.
+4. **Cross-File Sync:** When adding, renaming, or removing CLI subcommands, modules, or references, update [README.md](README.md), [SKILL.md](SKILL.md), [skill.json](skill.json), and [CHANGELOG.md](CHANGELOG.md).
+
+---
+
+## 3. Verification Commands
+
+Run syntax compilation and the full test suite before committing any change:
+
+```bash
+python3 -m py_compile scripts/*.py
+python3 -m unittest discover -v -s tests
+```
+
+All tests in [tests/test_cr.py](tests/test_cr.py) must pass without skipped assertions.
+
+---
+
+## 4. Git & Release Hygiene
+
+- **Default branch:** `main`.
+- **Commit style:** Use Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`, `test:`).
+- **Never commit:** `config/local.json`, `__pycache__/`, `*.pyc`, `.browser/`, `.env`, `.env.*`, `tasks/`, `.gemini/`, `.ai/`, or `scratch/`.

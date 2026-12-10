@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+"""
+Isolated Detached-Worktree Code Verification Engine (`scripts/worktree_verify.py`).
+
+Portable, zero-hardcoding verification for Merge Requests / Pull Requests:
+- Fetches remote refs without touching the active working tree or branch
+- Verifies clean mergeability via `git merge-tree --write-tree`
+- Audits staging blacklist, secret leaks, and optional `forbidden_identity_terms`
+- Integrates dynamically with sibling `process-task` scanners when installed
+- Executes auto-detected stack quality gates IN PARALLEL inside an ephemeral detached worktree
+- Provides token-budgeted diff slicing (`extract_token_budgeted_diff`) for fast Round 1 & Round N reviews
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from context_radar import scan_context_radar
+from diff_risk_audit import scan_diff_risks
+from env_paths import resolve_forbidden_identity_terms, resolve_process_task_root
+
+BLACKLIST_PREFIXES = (
+    "tasks/",
+    ".gemini/",
+    ".ai/",
+    ".claude/",
+    ".agents/",
+    ".browser/",
+)
+
+BLACKLIST_EXACT_OR_GLOB = re.compile(
+    r"(?:^|/)(?:\.env(?:\..+)?|.*\.(?:pem|key|p12|pfx))$",
+    re.IGNORECASE,
+)
+
+IDENTITY_ALLOWED_FILES_RE = re.compile(
+    r"(?:^|/)(?:commitlint\.config\.[a-z]+|AGENTS\.md|CLAUDE\.md|README\.md|\.github/.*|\.gitlab-ci\.yml|package\.json|composer\.json)$",
+    re.IGNORECASE,
+)
+
+SECRET_LINE_RE = re.compile(
+    r"(?:glpat-[A-Za-z0-9_\-]{20,}|ghp_[A-Za-z0-9]{30,}|shpat_[a-fA-F0-9]{32}|sk_live_[A-Za-z0-9]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)"
+)
+
+
+def run_cmd(
+    cmd: List[str],
+    cwd: Optional[Path] = None,
+    timeout: int = 120,
+    env: Optional[dict] = None,
+) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+    )
+
+
+def fetch_mr_refs(
+    repo_dir: Path,
+    provider: str = "gitlab",
+    iid: Optional[int] = None,
+    source_branch: Optional[str] = None,
+    target_branch: Optional[str] = None,
+    remote: str = "origin",
+    skip_fetch: bool = False,
+) -> Dict[str, str]:
+    """Fetch remote refs safely without modifying working tree (can skip duplicate fetch)."""
+    if not skip_fetch:
+        run_cmd(["git", "fetch", "--prune", remote], cwd=repo_dir, timeout=60)
+
+    resolved_head_ref = ""
+    if iid and provider == "gitlab":
+        ref_target = f"refs/remotes/{remote}/mr-{iid}"
+        if not skip_fetch or run_cmd(["git", "rev-parse", "--verify", ref_target], cwd=repo_dir, timeout=5).returncode != 0:
+            res = run_cmd(
+                ["git", "fetch", remote, f"merge-requests/{iid}/head:{ref_target}"],
+                cwd=repo_dir,
+                timeout=60,
+            )
+            if res.returncode == 0:
+                resolved_head_ref = ref_target
+        else:
+            resolved_head_ref = ref_target
+    elif iid and provider == "github":
+        ref_target = f"refs/remotes/{remote}/pr-{iid}"
+        if not skip_fetch or run_cmd(["git", "rev-parse", "--verify", ref_target], cwd=repo_dir, timeout=5).returncode != 0:
+            res = run_cmd(
+                ["git", "fetch", remote, f"pull/{iid}/head:{ref_target}"],
+                cwd=repo_dir,
+                timeout=60,
+            )
+            if res.returncode == 0:
+                resolved_head_ref = ref_target
+        else:
+            resolved_head_ref = ref_target
+
+    if not resolved_head_ref and source_branch:
+        cand = f"{remote}/{source_branch}" if not source_branch.startswith(f"{remote}/") else source_branch
+        chk = run_cmd(["git", "rev-parse", "--verify", cand], cwd=repo_dir, timeout=5)
+        if chk.returncode == 0:
+            resolved_head_ref = cand
+        else:
+            chk2 = run_cmd(["git", "rev-parse", "--verify", source_branch], cwd=repo_dir, timeout=5)
+            if chk2.returncode == 0:
+                resolved_head_ref = source_branch
+
+    if not resolved_head_ref:
+        raise RuntimeError(
+            f"Could not resolve MR/PR head ref (iid={iid}, source_branch={source_branch!r}) in {repo_dir}"
+        )
+
+    head_sha = run_cmd(["git", "rev-parse", resolved_head_ref], cwd=repo_dir, timeout=5).stdout.strip()
+
+    resolved_base_ref = ""
+    if target_branch:
+        cand_base = f"{remote}/{target_branch}" if not target_branch.startswith(f"{remote}/") else target_branch
+        if run_cmd(["git", "rev-parse", "--verify", cand_base], cwd=repo_dir, timeout=5).returncode == 0:
+            resolved_base_ref = cand_base
+        elif run_cmd(["git", "rev-parse", "--verify", target_branch], cwd=repo_dir, timeout=5).returncode == 0:
+            resolved_base_ref = target_branch
+
+    if not resolved_base_ref:
+        resolved_base_ref = detect_default_base_ref(repo_dir, remote=remote)
+
+    base_sha = run_cmd(["git", "rev-parse", resolved_base_ref], cwd=repo_dir, timeout=5).stdout.strip()
+    return {
+        "head_ref": resolved_head_ref,
+        "head_sha": head_sha,
+        "base_ref": resolved_base_ref,
+        "base_sha": base_sha,
+    }
+
+
+def detect_default_base_ref(repo_dir: Path, remote: str = "origin") -> str:
+    sym = run_cmd(["git", "symbolic-ref", f"refs/remotes/{remote}/HEAD"], cwd=repo_dir, timeout=5)
+    if sym.returncode == 0 and sym.stdout.strip():
+        return sym.stdout.strip().replace("refs/remotes/", "")
+    for name in ("staging", "development", "develop", "main", "master"):
+        cand = f"{remote}/{name}"
+        if run_cmd(["git", "rev-parse", "--verify", cand], cwd=repo_dir, timeout=5).returncode == 0:
+            return cand
+    return "HEAD"
+
+
+def check_mergeability(repo_dir: Path, base_ref: str, head_sha: str) -> Dict[str, Any]:
+    """Run `git merge-tree --write-tree` to verify 0-conflict merge without touching working tree."""
+    res = run_cmd(["git", "merge-tree", "--write-tree", base_ref, head_sha], cwd=repo_dir, timeout=30)
+    if res.returncode == 0:
+        return {
+            "clean": True,
+            "tree_sha": res.stdout.splitlines()[0].strip() if res.stdout else "",
+            "conflicts": [],
+        }
+    conflicts = []
+    for line in (res.stdout + "\n" + res.stderr).splitlines():
+        if "CONFLICT" in line:
+            conflicts.append(line.strip())
+    return {
+        "clean": False,
+        "tree_sha": "",
+        "conflicts": conflicts or [res.stdout.strip() or res.stderr.strip()],
+    }
+
+
+def collect_diff_summary(
+    repo_dir: Path,
+    base_ref: str,
+    head_sha: str,
+    since_sha: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Collect changed file list, line counts, commit log, and optional round-delta."""
+    numstat = run_cmd(["git", "diff", "--numstat", f"{base_ref}...{head_sha}"], cwd=repo_dir, timeout=20)
+    namestatus = run_cmd(["git", "diff", "--name-status", f"{base_ref}...{head_sha}"], cwd=repo_dir, timeout=20)
+    commits_res = run_cmd(
+        ["git", "log", "--oneline", f"{base_ref}..{head_sha}"],
+        cwd=repo_dir,
+        timeout=15,
+    )
+
+    added_total = 0
+    deleted_total = 0
+    files: List[Dict[str, Any]] = []
+    status_map: Dict[str, str] = {}
+    for line in namestatus.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            status_map[parts[-1]] = parts[0]
+
+    for line in numstat.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3:
+            a_raw, d_raw, path_str = parts[0], parts[1], parts[2]
+            a = int(a_raw) if a_raw.isdigit() else 0
+            d = int(d_raw) if d_raw.isdigit() else 0
+            added_total += a
+            deleted_total += d
+            files.append(
+                {
+                    "path": path_str,
+                    "status": status_map.get(path_str, "M"),
+                    "added": a,
+                    "deleted": d,
+                }
+            )
+
+    delta_info: Optional[Dict[str, Any]] = None
+    if since_sha:
+        chk = run_cmd(["git", "rev-parse", "--verify", since_sha], cwd=repo_dir, timeout=5)
+        if chk.returncode == 0:
+            resolved_since = chk.stdout.strip()
+            d_log = run_cmd(["git", "log", "--oneline", f"{resolved_since}..{head_sha}"], cwd=repo_dir, timeout=10)
+            d_files = run_cmd(["git", "diff", "--name-status", f"{resolved_since}..{head_sha}"], cwd=repo_dir, timeout=10)
+            delta_info = {
+                "since_sha": since_sha,
+                "commits": [l.strip() for l in d_log.stdout.splitlines() if l.strip()],
+                "changed_files": [l.strip() for l in d_files.stdout.splitlines() if l.strip()],
+            }
+
+    return {
+        "file_count": len(files),
+        "added_lines": added_total,
+        "deleted_lines": deleted_total,
+        "commits": [l.strip() for l in commits_res.stdout.splitlines() if l.strip()],
+        "files": files,
+        "round_delta": delta_info,
+    }
+
+
+def extract_token_budgeted_diff(
+    repo_dir: Path,
+    base_ref: str,
+    head_sha: str,
+    since_sha: Optional[str] = None,
+    max_lines: int = 300,
+    files: Optional[List[str]] = None,
+    stat_only: bool = False,
+) -> str:
+    """Return a bounded git diff (or incremental delta since `since_sha`) optimized for LLM context."""
+    range_expr = f"{since_sha}..{head_sha}" if since_sha else f"{base_ref}...{head_sha}"
+    if stat_only:
+        cmd = ["git", "diff", "--stat", range_expr]
+        if files:
+            cmd.append("--")
+            cmd.extend(files)
+        res = run_cmd(cmd, cwd=repo_dir, timeout=20)
+        return res.stdout.strip()
+
+    cmd = ["git", "diff", "-U3", range_expr]
+    if files:
+        cmd.append("--")
+        cmd.extend(files)
+    res = run_cmd(cmd, cwd=repo_dir, timeout=25)
+    lines = res.stdout.splitlines()
+    if len(lines) <= max_lines:
+        return "\n".join(lines)
+    omitted = len(lines) - max_lines
+    return "\n".join(lines[:max_lines]) + f"\n\n... [truncated {omitted} lines; pass --files <path> or increase --max-lines]"
+
+
+def _build_identity_leak_regex() -> Optional[re.Pattern]:
+    terms = resolve_forbidden_identity_terms()
+    if not terms:
+        return None
+    escaped = [re.escape(t) for t in terms if t]
+    if not escaped:
+        return None
+    return re.compile(r"\b(?:" + "|".join(escaped) + r")\b", re.IGNORECASE)
+
+
+def scan_hygiene_and_secrets(repo_dir: Path, base_ref: str, head_sha: str, files: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Audit changed files for blacklisted internal paths, secrets, and configured identity leaks."""
+    blacklist_hits: List[str] = []
+    for f in files:
+        if f.get("status", "").startswith("D"):
+            continue
+        p = f["path"]
+        if any(p.startswith(pref) for pref in BLACKLIST_PREFIXES) or BLACKLIST_EXACT_OR_GLOB.search(p):
+            if not p.endswith((".env.example", ".env.sample", ".env.template")):
+                blacklist_hits.append(p)
+
+    identity_re = _build_identity_leak_regex()
+    diff_res = run_cmd(["git", "diff", "-U0", f"{base_ref}...{head_sha}"], cwd=repo_dir, timeout=30)
+    secret_hits: List[str] = []
+    identity_hits: List[str] = []
+
+    current_file = ""
+    current_line = 0
+    hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+    for raw_line in diff_res.stdout.splitlines():
+        if raw_line.startswith("+++ b/"):
+            current_file = raw_line[6:].strip()
+            continue
+        m_h = hunk_re.match(raw_line)
+        if m_h:
+            current_line = int(m_h.group(1)) - 1
+            continue
+        if raw_line.startswith("+") and not raw_line.startswith("+++"):
+            current_line += 1
+            body = raw_line[1:]
+            if SECRET_LINE_RE.search(body):
+                secret_hits.append(f"{current_file}:{current_line}")
+            if identity_re and not IDENTITY_ALLOWED_FILES_RE.search(current_file) and identity_re.search(body):
+                identity_hits.append(f"{current_file}:{current_line}")
+        elif not raw_line.startswith("-"):
+            current_line += 1
+
+    passed = not (blacklist_hits or secret_hits or identity_hits)
+    return {
+        "passed": passed,
+        "blacklist_violations": blacklist_hits,
+        "secret_leaks": secret_hits[:20],
+        "identity_leaks": identity_hits[:20],
+    }
+
+
+def _sh_quote(s: str) -> str:
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+
+
+def _decompose_composite_pm_script(script_body: str) -> Optional[List[str]]:
+    """Decompose pure `npm/pnpm/yarn/bun run a && npm run b` chains into parallel sub-scripts."""
+    if "&&" not in (script_body or "") or "||" in script_body or ";" in script_body:
+        return None
+    parts = [seg.strip() for seg in script_body.split("&&") if seg.strip()]
+    sub_names: List[str] = []
+    for seg in parts:
+        m = re.fullmatch(r"(?:npm|pnpm|yarn|bun)\s+run\s+([A-Za-z0-9_:.-]+)", seg)
+        if not m:
+            return None
+        sub_names.append(m.group(1))
+    return sub_names if len(sub_names) >= 2 else None
+
+
+def _format_pm_run_cmd(pm: str, script_key: str, base_ref_for_guards: Optional[str]) -> str:
+    if script_key.endswith(":guard") and base_ref_for_guards:
+        q_base = _sh_quote(base_ref_for_guards)
+        if pm == "npm":
+            return f"BASE_REF={q_base} npm run {script_key} -- {q_base}"
+        return f"BASE_REF={q_base} {pm} run {script_key} {q_base}"
+    return f"{pm} run {script_key}"
+
+
+def discover_quality_commands(
+    worktree_dir: Path,
+    changed_files: List[str],
+    explicit_cmds: Optional[List[str]] = None,
+    skip_tests: bool = False,
+    base_ref_for_guards: Optional[str] = None,
+) -> List[Tuple[str, str]]:
+    """
+    Dynamically discover quality gate commands for ANY tech stack without hardcoding project names.
+    Decomposes composite `quality`/`verify` chains into parallel sub-gates and passes `base_ref` to `*:guard` scripts.
+    """
+    if explicit_cmds:
+        return [(f"custom_{i+1}", c) for i, c in enumerate(explicit_cmds)]
+
+    cmds: List[Tuple[str, str]] = []
+
+    # 1. Node / Frontend / Theme / Monorepo (`package.json`)
+    pkg_file = worktree_dir / "package.json"
+    if pkg_file.is_file():
+        try:
+            pkg = json.loads(pkg_file.read_text(encoding="utf-8"))
+        except Exception:
+            pkg = {}
+        scripts: Dict[str, str] = pkg.get("scripts") or {}
+        pm = "npm"
+        if (worktree_dir / "pnpm-lock.yaml").exists():
+            pm = "pnpm"
+        elif (worktree_dir / "yarn.lock").exists():
+            pm = "yarn"
+        elif (worktree_dir / "bun.lockb").exists():
+            pm = "bun"
+
+        has_node_modules = (worktree_dir / "node_modules").exists()
+
+        if has_node_modules and scripts:
+            composite_key = "quality" if "quality" in scripts else ("verify" if ("verify" in scripts and "deploy" not in scripts["verify"]) else None)
+            sub_keys = _decompose_composite_pm_script(scripts[composite_key]) if composite_key else None
+            if sub_keys:
+                for sk in sub_keys:
+                    if sk in scripts:
+                        cmds.append((f"package:{sk}", _format_pm_run_cmd(pm, sk, base_ref_for_guards)))
+            elif composite_key:
+                cmds.append((f"package:{composite_key}", _format_pm_run_cmd(pm, composite_key, base_ref_for_guards)))
+            else:
+                for key in ("lint", "lint:js", "lint:css", "typecheck", "type-check", "format:check", "theme:check"):
+                    if key in scripts:
+                        cmds.append((f"package:{key}", _format_pm_run_cmd(pm, key, base_ref_for_guards)))
+                for key in sorted(scripts.keys()):
+                    if key.endswith(":guard"):
+                        cmds.append((f"package:{key}", _format_pm_run_cmd(pm, key, base_ref_for_guards)))
+                if not skip_tests and "test" in scripts and "no test specified" not in scripts["test"]:
+                    cmds.append(("package:test", f"CI=1 {pm} test"))
+
+    # 2. PHP (`composer.json` or changed `.php` files)
+    composer_file = worktree_dir / "composer.json"
+    changed_php = [f for f in changed_files if f.endswith((".php", ".phtml")) and (worktree_dir / f).is_file()]
+    if changed_php and shutil.which("php"):
+        quoted = " ".join(_sh_quote(f) for f in changed_php[:60])
+        cmds.append(("php:syntax", f"for f in {quoted}; do php -l \"$f\" >/dev/null || exit 1; done"))
+    if composer_file.is_file() and (worktree_dir / "vendor").exists():
+        try:
+            comp = json.loads(composer_file.read_text(encoding="utf-8"))
+        except Exception:
+            comp = {}
+        c_scripts: Dict[str, Any] = comp.get("scripts") or {}
+        for key in ("lint", "phpcs", "phpstan", "stan"):
+            if key in c_scripts:
+                cmds.append((f"composer:{key}", f"composer run-script {key}"))
+        if not skip_tests and "test" in c_scripts:
+            cmds.append(("composer:test", "composer run-script test"))
+
+    # 3. Python (`pyproject.toml` / `requirements.txt` / changed `.py` files)
+    changed_py = [f for f in changed_files if f.endswith(".py") and (worktree_dir / f).is_file()]
+    if changed_py:
+        quoted_py = " ".join(_sh_quote(f) for f in changed_py[:80])
+        cmds.append(("python:py_compile", f"{_sh_quote(sys.executable)} -m py_compile {quoted_py}"))
+        if shutil.which("ruff"):
+            cmds.append(("python:ruff", f"ruff check {quoted_py}"))
+
+    # 4. Optional sibling `process-task` template syntax linter (Liquid / Stencil)
+    pt_root = resolve_process_task_root()
+    if pt_root:
+        tpl_linter = pt_root / "scripts" / "syntax" / "lint_template_syntax.py"
+        changed_tpl = [f for f in changed_files if f.endswith((".liquid", ".html")) and (worktree_dir / f).is_file()]
+        if tpl_linter.is_file() and changed_tpl:
+            quoted_tpl = " ".join(_sh_quote(f) for f in changed_tpl[:80])
+            cmds.append(("syntax:templates", f"{_sh_quote(sys.executable)} {_sh_quote(str(tpl_linter))} --repo . {quoted_tpl}"))
+
+    return cmds
+
+
+_REPORTED_FILE_EXT_RE = re.compile(r"[A-Za-z0-9_./-]+\.(?:liquid|php|phtml|js|jsx|ts|tsx|css|scss|vue|py)")
+
+
+def _exec_single_gate(
+    label: str,
+    shell_cmd: str,
+    wt_dir: Path,
+    env: dict,
+    changed_paths: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    c_start = time.time()
+    bash_bin = shutil.which("bash")
+    if bash_bin:
+        run_args: Any = [bash_bin, "-lc", shell_cmd]
+        use_shell = False
+    elif sys.platform.startswith("win"):
+        run_args = shell_cmd
+        use_shell = True
+    else:
+        run_args = [shutil.which("sh") or "/bin/sh", "-c", shell_cmd]
+        use_shell = False
+    proc = subprocess.run(
+        run_args,
+        cwd=str(wt_dir),
+        capture_output=True,
+        text=True,
+        timeout=180,
+        env=env,
+        shell=use_shell,
+    )
+    combined = (proc.stdout + "\n" + proc.stderr).strip()
+    passed = proc.returncode == 0
+    legacy_only_warning = False
+
+    # Brownfield attribution: if a full-repo file linter fails exclusively on untouched legacy files, downgrade to warning
+    if not passed and changed_paths and any(k in label for k in ("theme:check", "phpcs", "phpstan")):
+        mentioned_files = _REPORTED_FILE_EXT_RE.findall(combined)
+        if mentioned_files:
+            touches_mr = any(
+                (cp in combined) or (Path(cp).name in combined)
+                for cp in changed_paths
+            )
+            if not touches_mr:
+                passed = True
+                legacy_only_warning = True
+
+    tail = ""
+    if not passed:
+        tail = combined[-1200:]
+    elif legacy_only_warning:
+        tail = "[LEGACY_ONLY_WARN] 0 offenses in MR-modified files (untouched legacy offenses ignored)."
+
+    return {
+        "name": label,
+        "command": shell_cmd,
+        "passed": passed,
+        "legacy_only_warning": legacy_only_warning,
+        "exit_code": proc.returncode,
+        "duration_sec": round(time.time() - c_start, 2),
+        "output_tail": tail,
+    }
+
+
+def run_worktree_verification(
+    repo_dir: Path,
+    head_sha: str,
+    base_ref: str,
+    iid: Optional[int] = None,
+    since_sha: Optional[str] = None,
+    explicit_cmds: Optional[List[str]] = None,
+    skip_tests: bool = False,
+    receipt_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Execute complete isolated verification on `head_sha` vs `base_ref`:
+    1. Mergeability (`git merge-tree`)
+    2. Diff stats & optional round delta (`since_sha..head_sha`)
+    3. Staging blacklist, secret & optional identity leak scan
+    4. Optional sibling `process-task` diff risk scan (`audit_diff_quality.py`)
+    5. Stack-detected quality commands IN PARALLEL inside an ephemeral detached worktree
+    """
+    t0 = time.time()
+    merge_info = check_mergeability(repo_dir, base_ref, head_sha)
+    diff_info = collect_diff_summary(repo_dir, base_ref, head_sha, since_sha=since_sha)
+    hygiene_info = scan_hygiene_and_secrets(repo_dir, base_ref, head_sha, diff_info["files"])
+
+    changed_paths = [
+        f["path"] for f in diff_info["files"] if not str(f.get("status", "")).startswith("D")
+    ]
+
+    wt_prefix = f"cr-wt-{repo_dir.name}-mr{iid or 'x'}-"
+    wt_dir = Path(tempfile.mkdtemp(prefix=wt_prefix))
+    wt_dir.rmdir()
+
+    quality_results: List[Dict[str, Any]] = []
+    diff_risk_result: Optional[Dict[str, Any]] = None
+
+    try:
+        add_res = run_cmd(
+            ["git", "worktree", "add", "--detach", str(wt_dir), head_sha],
+            cwd=repo_dir,
+            timeout=30,
+        )
+        if add_res.returncode != 0:
+            raise RuntimeError(f"git worktree add failed: {add_res.stderr.strip()}")
+
+        for dep_name in ("node_modules", "vendor", ".venv"):
+            src_dep = repo_dir / dep_name
+            dst_dep = wt_dir / dep_name
+            if src_dep.is_dir() and not dst_dep.exists():
+                try:
+                    dst_dep.symlink_to(src_dep)
+                except Exception:
+                    pass
+
+        cmds = discover_quality_commands(
+            wt_dir,
+            changed_paths,
+            explicit_cmds=explicit_cmds,
+            skip_tests=skip_tests,
+            base_ref_for_guards=base_ref,
+        )
+
+        env = os.environ.copy()
+        env.setdefault("CI", "1")
+        clean_target = base_ref[len("origin/"):] if base_ref.startswith("origin/") else base_ref
+        env["BASE_REF"] = base_ref
+        env["GIT_BASE_REF"] = base_ref
+        env["CI_MERGE_REQUEST_TARGET_BRANCH_NAME"] = clean_target
+        env["GITHUB_BASE_REF"] = clean_target
+
+        # Run diff_risk_scan + context_radar + all independent quality gates concurrently
+        max_workers = min(6, max(2, len(cmds) + 2))
+        context_radar_result: Optional[Dict[str, Any]] = None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            dr_future = pool.submit(scan_diff_risks, repo_dir, base_ref, head_sha)
+            cr_future = pool.submit(scan_context_radar, repo_dir, base_ref, head_sha, changed_paths)
+            gate_futures = [pool.submit(_exec_single_gate, lbl, cmd, wt_dir, env, changed_paths) for lbl, cmd in cmds]
+
+            diff_risk_result = dr_future.result()
+            context_radar_result = cr_future.result()
+            quality_results = [gf.result() for gf in gate_futures]
+    finally:
+        run_cmd(["git", "worktree", "remove", "--force", str(wt_dir)], cwd=repo_dir, timeout=20)
+        if wt_dir.exists():
+            shutil.rmtree(wt_dir, ignore_errors=True)
+        run_cmd(["git", "worktree", "prune"], cwd=repo_dir, timeout=10)
+
+    all_quality_pass = all(r["passed"] for r in quality_results)
+    diff_risk_pass = bool(diff_risk_result["passed"]) if diff_risk_result else True
+    overall_pass = bool(merge_info["clean"] and hygiene_info["passed"] and diff_risk_pass and all_quality_pass)
+
+    receipt = {
+        "overall_pass": overall_pass,
+        "repo_dir": str(repo_dir),
+        "base_ref": base_ref,
+        "head_sha": head_sha,
+        "short_sha": head_sha[:7],
+        "duration_sec": round(time.time() - t0, 2),
+        "mergeability": merge_info,
+        "diff": diff_info,
+        "hygiene": hygiene_info,
+        "diff_risk_scan": diff_risk_result,
+        "context_radar": context_radar_result,
+        "quality_gates": quality_results,
+    }
+
+    if receipt_path:
+        receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        receipt_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    return receipt

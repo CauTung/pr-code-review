@@ -1,0 +1,25 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local config & runtime
+config/local.json
+.env
+.env.*
+!.env.example
+.browser/
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Internal agent / workspace artifacts
+.gemini/
+.ai/
+tasks/
+scratch/

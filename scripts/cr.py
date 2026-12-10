@@ -1,0 +1,989 @@
+#!/usr/bin/env python3
+"""
+Unified Code Review Orchestrator CLI (`scripts/cr.py`).
+
+Time- and token-optimized review workflow across any OS, repository, and tech stack:
+- `review`               : 1-shot intake + ClickUp sync + parallel worktree quality verification (cuts startup to 1 turn)
+- `diff`                 : Token-budgeted diff / Round-N delta viewer
+- `ship`                 : 1-shot post-approval closeout (SHA-locked GitLab merge w/ explicit uncheck of Delete source branch
+                           AND/OR ClickUp `task-sync` update via `--channel auto|gitlab|clickup|both|none`)
+- `intake` / `verify`    : Granular Phase 0 / Phase 1 commands when needed independently
+- `gitlab-*`             : Direct Token or batched headless Chrome raw CDP GitLab actions
+- `clickup-*`            : Native `/task-sync` bridge (status, optional draft scaffolding, pre-flight validation, post)
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from typing import Any, Dict, List, Optional
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from clickup_bridge import (
+    extract_design_and_preview_links,
+    find_task_dir,
+    inspect_clickup_task,
+    post_clickup_update,
+    scaffold_changelog_draft,
+    validate_clickup_draft,
+)
+from env_paths import (
+    load_task_sync_config,
+    resolve_default_gitlab_origin,
+    resolve_workspaces_roots,
+)
+from gitlab_cdp import (
+    GitLabAuthRequiredError,
+    GitLabClient,
+    GitLabSafetyLockError,
+    build_gitlab_client,
+    interactive_gitlab_login,
+    sync_chrome_profile,
+)
+from repo_resolver import (
+    ParsedPRUrl,
+    discover_project_context_files,
+    extract_clickup_task_id,
+    find_local_repo,
+    parse_pr_url,
+)
+from worktree_verify import (
+    extract_token_budgeted_diff,
+    fetch_mr_refs,
+    run_cmd,
+    run_worktree_verification,
+)
+
+
+def _inspect_github_pr(parsed: ParsedPRUrl, repo_dir: Optional[Path]) -> Optional[Dict[str, Any]]:
+    if not shutil.which("gh"):
+        return None
+    fields = "number,title,body,state,headRefName,baseRefName,headRefOid,mergeStateStatus,url,author"
+    proc = subprocess.run(
+        ["gh", "pr", "view", parsed.web_url, "--json", fields],
+        cwd=str(repo_dir) if repo_dir else None,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        d = json.loads(proc.stdout)
+    except Exception:
+        return None
+    return {
+        "provider": "github",
+        "iid": d.get("number") or parsed.iid,
+        "web_url": d.get("url") or parsed.web_url,
+        "title": d.get("title") or "",
+        "description": d.get("body") or "",
+        "state": (d.get("state") or "").lower(),
+        "author": (d.get("author") or {}).get("login") or "",
+        "source_branch": d.get("headRefName") or "",
+        "target_branch": d.get("baseRefName") or "",
+        "head_sha": d.get("headRefOid") or "",
+        "detailed_merge_status": d.get("mergeStateStatus") or "",
+        "last_reviewed_sha": None,
+    }
+
+
+def _collect_known_tasks_roots(repo_dir: Path) -> List[Path]:
+    roots = [repo_dir / "tasks"]
+    cfg = load_task_sync_config()
+    cu_def = ((cfg.get("clickup") or {}).get("default_project") or "").strip()
+    if cu_def:
+        for ws in resolve_workspaces_roots():
+            cand = ws / cu_def / "tasks"
+            if cand.is_dir() and cand not in roots:
+                roots.append(cand)
+    return roots
+
+
+def _run_intake_core(
+    mr_url: str,
+    repo: Optional[str] = None,
+    workspaces_root: Optional[str] = None,
+    task_override: Optional[str] = None,
+    no_sync: bool = False,
+) -> Dict[str, Any]:
+    parsed = parse_pr_url(mr_url)
+    if not parsed:
+        raise ValueError(f"Unsupported MR/PR URL: {mr_url}")
+
+    repo_dir = find_local_repo(parsed, workspaces_root=workspaces_root, explicit_repo=repo)
+    if not repo_dir:
+        raise FileNotFoundError(
+            f"Could not locate local repository for '{parsed.project_path}'. Pass `--repo /path/to/repo`."
+        )
+
+    # Fetch remote MR metadata AND git refs in parallel to save wall-clock time
+    mr_meta: Dict[str, Any] = {}
+    auth_warning: Optional[str] = None
+
+    def _fetch_remote_meta() -> Tuple[Dict[str, Any], Optional[str]]:
+        if parsed.provider == "gitlab":
+            try:
+                info = GitLabClient(parsed).inspect_mr()
+                return {k: v for k, v in info.items() if not k.startswith("_")}, None
+            except GitLabAuthRequiredError as e:
+                return {}, str(e)
+            except Exception as e:
+                return {}, f"GitLab metadata fetch warning: {e}"
+        elif parsed.provider == "github":
+            return (_inspect_github_pr(parsed, repo_dir) or {}), None
+        return {}, None
+
+    def _fetch_git_head() -> Optional[Dict[str, str]]:
+        try:
+            return fetch_mr_refs(repo_dir, provider=parsed.provider, iid=parsed.iid)
+        except Exception:
+            return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_meta = pool.submit(_fetch_remote_meta)
+        f_git = pool.submit(_fetch_git_head)
+        mr_meta, auth_warning = f_meta.result()
+        refs = f_git.result()
+
+    source_branch = mr_meta.get("source_branch") or ""
+    target_branch = mr_meta.get("target_branch") or ""
+
+    if refs is None:
+        refs = fetch_mr_refs(
+            repo_dir,
+            provider=parsed.provider,
+            iid=parsed.iid,
+            source_branch=source_branch or None,
+            target_branch=target_branch or None,
+            skip_fetch=True,
+        )
+    elif target_branch and not refs["base_ref"].endswith(f"/{target_branch}"):
+        refs = fetch_mr_refs(
+            repo_dir,
+            provider=parsed.provider,
+            iid=parsed.iid,
+            source_branch=source_branch or None,
+            target_branch=target_branch,
+            skip_fetch=True,
+        )
+
+    commits_out = run_cmd(
+        ["git", "log", "--format=%s", f"{refs['base_ref']}..{refs['head_sha']}"],
+        cwd=repo_dir,
+        timeout=15,
+    )
+    commit_subjects = [l.strip() for l in commits_out.stdout.splitlines() if l.strip()]
+
+    tasks_roots = _collect_known_tasks_roots(repo_dir)
+    task_id = task_override or extract_clickup_task_id(
+        texts=[mr_meta.get("title") or "", mr_meta.get("description") or ""],
+        source_branch=source_branch,
+        commit_subjects=commit_subjects,
+        known_tasks_roots=tasks_roots,
+    )
+
+    clickup_info: Optional[Dict[str, Any]] = None
+    if task_id:
+        clickup_info = inspect_clickup_task(task_id, repo_dir=repo_dir, do_sync=not no_sync)
+
+    hint_tokens = re.findall(r"[A-Za-z]+-\d+|[A-Za-z0-9]{4,}", f"{source_branch} {mr_meta.get('title', '')}")
+    project_ctx = discover_project_context_files(repo_dir, hints=hint_tokens[:8])
+
+    mr_links = extract_design_and_preview_links(mr_meta.get("description") or "")
+    figma_urls = list(dict.fromkeys(((clickup_info or {}).get("figma_urls") or []) + mr_links["figma_urls"]))
+    preview_urls = list(dict.fromkeys(((clickup_info or {}).get("preview_urls") or []) + mr_links["preview_urls"]))
+
+    payload: Dict[str, Any] = {
+        "pr": parsed.to_dict(),
+        "repo_dir": str(repo_dir),
+        "git_refs": refs,
+        "commits": commit_subjects[:25],
+        "mr_metadata": mr_meta,
+        "gitlab_auth_warning": auth_warning,
+        "clickup_task_id": task_id,
+        "clickup": clickup_info,
+        "figma_urls": figma_urls,
+        "preview_urls": preview_urls,
+        "project_context": project_ctx,
+    }
+
+    if clickup_info and clickup_info.get("task_dir"):
+        probe_file = Path(clickup_info["task_dir"]) / "evidence" / ".probes" / f"mr_{parsed.iid}_intake.json"
+        probe_file.parent.mkdir(parents=True, exist_ok=True)
+        probe_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        payload["receipt_path"] = str(probe_file)
+
+    return payload
+
+
+def cmd_intake(args: argparse.Namespace) -> int:
+    try:
+        payload = _run_intake_core(
+            mr_url=args.mr_url,
+            repo=args.repo,
+            workspaces_root=args.workspaces_root,
+            task_override=args.task,
+            no_sync=args.no_sync,
+        )
+    except Exception as e:
+        print(f"[ERROR] {e}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        _print_intake_summary(payload)
+    return 0
+
+
+def _print_intake_summary(p: Dict[str, Any]) -> None:
+    pr = p["pr"]
+    mr = p.get("mr_metadata") or {}
+    refs = p["git_refs"]
+    cu = p.get("clickup") or {}
+    ctx = p["project_context"]
+    print(f"=== CODE REVIEW INTAKE: {pr['provider'].upper()} #{pr['iid']} ===")
+    print(f"URL           : {pr['web_url']}")
+    print(f"Local Repo    : {p['repo_dir']}")
+    if ctx.get("detected_stack"):
+        print(f"Detected Stack: {', '.join(ctx['detected_stack'])}")
+    if mr.get("title"):
+        print(f"Title         : {mr['title']} (state={mr.get('state')}, author={mr.get('author')})")
+    print(
+        f"Branches      : {mr.get('source_branch') or refs['head_ref']} -> "
+        f"{mr.get('target_branch') or refs['base_ref']} (HEAD={refs['head_sha'][:8]})"
+    )
+    if mr.get("force_remove_source_branch"):
+        print("Delete Branch : [!] CHECKED on MR (cr.py will auto-uncheck before merge)")
+    if mr.get("last_reviewed_sha"):
+        print(f"Last Reviewed : {mr['last_reviewed_sha']}")
+    if p.get("gitlab_auth_warning"):
+        print(f"GitLab Auth   : [!] {p['gitlab_auth_warning']}")
+    if p.get("clickup_task_id"):
+        bud = cu.get("budget") or {}
+        sal = cu.get("dev_salutation") or {}
+        print(
+            f"ClickUp Task  : {p['clickup_task_id']} | status='{cu.get('status')}' | "
+            f"dev={sal.get('handle')} ({sal.get('self')}->{sal.get('call')}) | "
+            f"budget={bud.get('spent_hours', 0)}h/{bud.get('estimated_hours', 0)}h | "
+            f"mr_dedicate={cu.get('is_mr_dedicate')}"
+        )
+        print(f"Changelog Dir : {cu.get('changelog_dir')}")
+        for rc in (cu.get("recent_comments") or []):
+            print(f"Recent Note   : [{rc['author']}] {rc['preview']}")
+    else:
+        print("ClickUp Task  : [not detected — ClickUp optional or pass --task <ID>]")
+    if p.get("figma_urls"):
+        print(f"Figma Links   : {', '.join(p['figma_urls'][:3])}")
+    if p.get("preview_urls"):
+        print(f"Preview Links : {', '.join(p['preview_urls'][:3])}")
+    print(f"Project Docs  : {', '.join(ctx['instruction_files']) or 'none'}")
+    if ctx.get("constraints_file"):
+        print(f"Constraints   : {ctx['constraints_file']}")
+    if ctx.get("matched_specs"):
+        print(f"Matched Specs : {', '.join(ctx['matched_specs'][:5])}")
+
+
+_SHARED_FILE_HINT_RE = re.compile(
+    r"(?:^|/)(?:package\.json|composer\.json|settings_schema\.json|.*token.*|.*layout.*|.*route.*|.*schema.*|.*migration.*|config/|shared/)",
+    re.IGNORECASE,
+)
+
+
+def compute_multi_mr_overlaps(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Analyze 2+ reviewed MRs/PRs for overlapping files and recommend deterministic merge order:
+    - Passing MRs touching shared/foundation/config files merge first (lower IID tie-breaker)
+    - Overlapping files are flagged so subsequent MRs rebase cleanly after MR #1 merges
+    """
+    file_to_iids: Dict[str, List[int]] = {}
+    for ent in entries:
+        iid = int(ent["iid"])
+        for fp in ent.get("files") or []:
+            file_to_iids.setdefault(fp, [])
+            if iid not in file_to_iids[fp]:
+                file_to_iids[fp].append(iid)
+
+    overlapping = {fp: sorted(iids) for fp, iids in sorted(file_to_iids.items()) if len(iids) >= 2}
+
+    def _order_key(ent: Dict[str, Any]) -> Tuple[int, int, int]:
+        passed_rank = 0 if ent.get("overall_pass") else 1
+        touches_shared = 0 if any(_SHARED_FILE_HINT_RE.search(f) for f in (ent.get("files") or [])) else 1
+        return (passed_rank, touches_shared, int(ent["iid"]))
+
+    ordered = [int(e["iid"]) for e in sorted(entries, key=_order_key)]
+    return {
+        "overlap_count": len(overlapping),
+        "overlapping_files": overlapping,
+        "recommended_merge_order": ordered,
+        "rebase_warning": len(overlapping) > 0,
+    }
+
+
+def _review_single_mr(args: argparse.Namespace, mr_url: str) -> Dict[str, Any]:
+    intake = _run_intake_core(
+        mr_url=mr_url,
+        repo=args.repo,
+        workspaces_root=args.workspaces_root,
+        task_override=args.task,
+        no_sync=args.no_sync,
+    )
+    repo_dir = Path(intake["repo_dir"])
+    refs = intake["git_refs"]
+    mr = intake.get("mr_metadata") or {}
+    since_sha = args.since_sha or mr.get("last_reviewed_sha")
+
+    receipt_path: Optional[Path] = None
+    cu = intake.get("clickup") or {}
+    if cu.get("task_dir"):
+        receipt_path = Path(cu["task_dir"]) / "evidence" / ".probes" / f"mr_{intake['pr']['iid']}_verify_{refs['head_sha'][:7]}.json"
+
+    receipt = run_worktree_verification(
+        repo_dir=repo_dir,
+        head_sha=refs["head_sha"],
+        base_ref=refs["base_ref"],
+        iid=intake["pr"]["iid"],
+        since_sha=since_sha,
+        explicit_cmds=args.cmd or None,
+        skip_tests=args.skip_tests,
+        receipt_path=receipt_path,
+    )
+    return {"intake": intake, "verification": receipt}
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    """1-Shot combined intake + isolated detached-worktree verification (supports 1 or multiple MR URLs)."""
+    urls: List[str] = list(args.mr_urls)
+    if len(urls) == 1:
+        try:
+            bundle = _review_single_mr(args, urls[0])
+        except Exception as e:
+            print(f"[ERROR] {e}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(bundle, indent=2, ensure_ascii=False))
+        else:
+            _print_intake_summary(bundle["intake"])
+            print("")
+            _print_verify_summary(bundle["verification"], compact_files=True)
+        return 0 if bundle["verification"]["overall_pass"] else 1
+
+    # Multi-MR mode: run each review and compute cross-MR file overlap & merge-order matrix
+    results: List[Dict[str, Any]] = []
+    for url in urls:
+        try:
+            results.append(_review_single_mr(args, url))
+        except Exception as e:
+            print(f"[ERROR] Failed reviewing {url}: {e}", file=sys.stderr)
+            return 1
+
+    overlap_entries = [
+        {
+            "iid": r["intake"]["pr"]["iid"],
+            "url": r["intake"]["pr"]["web_url"],
+            "overall_pass": r["verification"]["overall_pass"],
+            "files": [f["path"] for f in (r["verification"]["diff"].get("files") or [])],
+        }
+        for r in results
+    ]
+    matrix = compute_multi_mr_overlaps(overlap_entries)
+    all_pass = all(r["verification"]["overall_pass"] for r in results)
+
+    if args.json:
+        print(json.dumps({"reviews": results, "multi_mr_matrix": matrix}, indent=2, ensure_ascii=False))
+    else:
+        for idx, r in enumerate(results):
+            if idx > 0:
+                print("\n" + "=" * 60)
+            _print_intake_summary(r["intake"])
+            print("")
+            _print_verify_summary(r["verification"], compact_files=True)
+        print("\n=== MULTI-MR OVERLAP & MERGE ORDER MATRIX ===")
+        print(f"Recommended Order : {' -> '.join('#' + str(i) for i in matrix['recommended_merge_order'])}")
+        print(f"Overlapping Files : {matrix['overlap_count']}")
+        for fp, iids in list(matrix["overlapping_files"].items())[:20]:
+            print(f"  - {fp} (touched by MRs: {', '.join('#' + str(i) for i in iids)})")
+        if matrix["rebase_warning"]:
+            print("Note: Merge in the recommended order and verify later MR(s) still merge cleanly afterward.")
+    return 0 if all_pass else 1
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    parsed = parse_pr_url(args.target)
+    repo_dir = find_local_repo(parsed, workspaces_root=args.workspaces_root, explicit_repo=args.repo)
+    if not repo_dir:
+        print("[ERROR] Could not resolve local repository. Pass `--repo /path/to/repo`.", file=sys.stderr)
+        return 1
+
+    source_branch = args.source
+    target_branch = args.base
+    since_sha = args.since_sha
+    iid: Optional[int] = parsed.iid if parsed else None
+
+    if parsed and parsed.provider == "gitlab" and (not target_branch or not source_branch):
+        try:
+            info = GitLabClient(parsed).inspect_mr()
+            source_branch = source_branch or info.get("source_branch")
+            target_branch = target_branch or info.get("target_branch")
+            since_sha = since_sha or info.get("last_reviewed_sha")
+        except Exception:
+            pass
+    elif parsed and parsed.provider == "github" and (not target_branch or not source_branch):
+        gh_info = _inspect_github_pr(parsed, repo_dir) or {}
+        source_branch = source_branch or gh_info.get("source_branch")
+        target_branch = target_branch or gh_info.get("target_branch")
+
+    if parsed:
+        refs = fetch_mr_refs(
+            repo_dir,
+            provider=parsed.provider,
+            iid=parsed.iid,
+            source_branch=source_branch,
+            target_branch=target_branch,
+        )
+        head_sha = refs["head_sha"]
+        base_ref = refs["base_ref"]
+    else:
+        chk = run_cmd(["git", "rev-parse", "--verify", args.target], cwd=repo_dir, timeout=5)
+        if chk.returncode != 0:
+            print(f"[ERROR] Target '{args.target}' is neither a supported MR/PR URL nor a valid git ref.", file=sys.stderr)
+            return 1
+        head_sha = chk.stdout.strip()
+        base_ref = target_branch or "HEAD~1"
+
+    receipt_path: Optional[Path] = None
+    if args.task:
+        t_dir = find_task_dir(args.task, repo_dir=repo_dir)
+        if t_dir:
+            tag = f"mr_{iid}_" if iid else ""
+            receipt_path = t_dir / "evidence" / ".probes" / f"{tag}verify_{head_sha[:7]}.json"
+
+    receipt = run_worktree_verification(
+        repo_dir=repo_dir,
+        head_sha=head_sha,
+        base_ref=base_ref,
+        iid=iid,
+        since_sha=since_sha,
+        explicit_cmds=args.cmd or None,
+        skip_tests=args.skip_tests,
+        receipt_path=receipt_path,
+    )
+
+    if args.json:
+        print(json.dumps(receipt, indent=2, ensure_ascii=False))
+    else:
+        _print_verify_summary(receipt, compact_files=True)
+
+    return 0 if receipt["overall_pass"] else 1
+
+
+def _print_verify_summary(r: Dict[str, Any], compact_files: bool = False) -> None:
+    verdict = "PASS" if r["overall_pass"] else "FAIL"
+    diff = r["diff"]
+    m = r["mergeability"]
+    h = r["hygiene"]
+    print(f"=== ISOLATED WORKTREE VERIFICATION: {verdict} ({r['duration_sec']}s) ===")
+    print(f"Repo / Refs   : {r['repo_dir']} | {r['short_sha']} -> {r['base_ref']}")
+    print(f"Mergeability  : {'CLEAN (0 conflicts)' if m['clean'] else 'CONFLICTS: ' + '; '.join(m['conflicts'])}")
+    print(f"Diff Summary  : {diff['file_count']} files (+{diff['added_lines']} / -{diff['deleted_lines']})")
+    if diff.get("round_delta"):
+        rd = diff["round_delta"]
+        print(f"Round Delta   : since {rd['since_sha'][:8]} -> {len(rd['commits'])} commits, {len(rd['changed_files'])} files")
+    print(
+        f"Hygiene Scan  : {'PASS' if h['passed'] else 'FAIL'} "
+        f"(blacklist={len(h['blacklist_violations'])}, secrets={len(h['secret_leaks'])}, identity_leaks={len(h['identity_leaks'])})"
+    )
+    if not h["passed"]:
+        for k in ("blacklist_violations", "secret_leaks", "identity_leaks"):
+            if h[k]:
+                print(f"  - {k}: {', '.join(h[k])}")
+    if r.get("diff_risk_scan"):
+        drs = r["diff_risk_scan"]
+        crit = drs.get("critical_count", 0)
+        warn = drs.get("warn_count", 0)
+        status_str = "PASS" if (crit == 0 and warn == 0) else ("FAIL" if crit > 0 else f"WARN ({warn})")
+        print(f"Diff Risk     : {status_str} (critical={crit}, warn={warn})")
+        for f in (drs.get("findings") or [])[:15]:
+            print(f"  - [{f['severity']}] {f['file']}:{f['line']} | {f['rule']} — {f['message']}")
+        extra = len(drs.get("findings") or []) - 15
+        if extra > 0:
+            print(f"  ... +{extra} more diff risk finding(s) (see JSON receipt)")
+    for q in r["quality_gates"]:
+        if q.get("legacy_only_warning"):
+            st = "PASS (legacy-only warn)"
+        elif q["passed"]:
+            st = "PASS"
+        else:
+            st = f"FAIL (exit {q['exit_code']})"
+        print(f"Gate [{q['name']}] : {st} ({q['duration_sec']}s) — `{q['command']}`")
+        if (not q["passed"] or q.get("legacy_only_warning")) and q.get("output_tail"):
+            print(f"  {q['output_tail']}")
+    if r.get("context_radar"):
+        cr = r["context_radar"]
+        callers = cr.get("sibling_callers_on_target") or []
+        ev_peers = cr.get("event_contract_peers_on_target") or []
+        evs = cr.get("custom_events_touched") or []
+        hints = cr.get("ui_a11y_hints") or []
+        if callers or ev_peers or evs or hints:
+            print("Reviewer Radar:")
+            if callers:
+                print(f"  Sibling Callers : {', '.join(callers[:6])}")
+            if evs:
+                print(f"  Custom Events   : {', '.join(evs[:6])}" + (f" (peers: {', '.join(ev_peers[:5])})" if ev_peers else ""))
+            for h_item in hints[:8]:
+                print(f"  - [{h_item['category']}] {h_item['file']}:{h_item['line']} — {h_item['detail']}")
+    if compact_files and diff.get("files"):
+        top = sorted(diff["files"], key=lambda x: x["added"] + x["deleted"], reverse=True)[:15]
+        print("Changed Files (top by delta):")
+        for f in top:
+            print(f"  [{f['status']}] {f['path']} (+{f['added']}/-{f['deleted']})")
+        if len(diff["files"]) > 15:
+            print(f"  ... +{len(diff['files']) - 15} more files")
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    parsed = parse_pr_url(args.target)
+    repo_dir = find_local_repo(parsed, workspaces_root=args.workspaces_root, explicit_repo=args.repo)
+    if not repo_dir:
+        print("[ERROR] Could not resolve local repository. Pass `--repo /path/to/repo`.", file=sys.stderr)
+        return 1
+
+    if parsed:
+        refs = fetch_mr_refs(
+            repo_dir,
+            provider=parsed.provider,
+            iid=parsed.iid,
+            target_branch=args.base,
+            skip_fetch=args.no_fetch,
+        )
+        head_sha = refs["head_sha"]
+        base_ref = refs["base_ref"]
+    else:
+        chk = run_cmd(["git", "rev-parse", "--verify", args.target], cwd=repo_dir, timeout=5)
+        if chk.returncode != 0:
+            print(f"[ERROR] Invalid git ref: {args.target}", file=sys.stderr)
+            return 1
+        head_sha = chk.stdout.strip()
+        base_ref = args.base or "HEAD~1"
+
+    out = extract_token_budgeted_diff(
+        repo_dir=repo_dir,
+        base_ref=base_ref,
+        head_sha=head_sha,
+        since_sha=args.since_sha,
+        max_lines=args.max_lines,
+        files=args.files,
+        stat_only=args.stat_only,
+    )
+    print(out)
+    return 0
+
+
+def cmd_gitlab_login(args: argparse.Namespace) -> int:
+    try:
+        interactive_gitlab_login(args.url)
+        return 0
+    except Exception as e:
+        print(f"[ERROR] {e}", file=sys.stderr)
+        return 1
+
+
+def cmd_gitlab_sync_chrome(args: argparse.Namespace) -> int:
+    ok = sync_chrome_profile(args.profile)
+    return 0 if ok else 1
+
+
+def cmd_gitlab_inspect(args: argparse.Namespace) -> int:
+    try:
+        client = build_gitlab_client(args.mr_url)
+        info = client.inspect_mr()
+        clean = {k: v for k, v in info.items() if not k.startswith("_")}
+        print(json.dumps(clean, indent=2, ensure_ascii=False))
+        return 0
+    except GitLabAuthRequiredError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+
+
+def cmd_gitlab_comment(args: argparse.Namespace) -> int:
+    try:
+        client = build_gitlab_client(args.mr_url)
+        if args.file:
+            res = client.post_comment_from_file(Path(args.file))
+        else:
+            res = client.post_comment_text(args.comment_text)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            tag = "DEDUPLICATED (already exists)" if res["deduplicated"] else "POSTED"
+            print(f"[{tag}] {res['note_url']}")
+        return 0
+    except GitLabAuthRequiredError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+
+
+def cmd_gitlab_approve_merge(args: argparse.Namespace) -> int:
+    try:
+        client = build_gitlab_client(args.mr_url)
+        res = client.approve_and_merge(
+            approved_comment_file=Path(args.file) if args.file else None,
+            comment_text=args.comment_text,
+            lgtm=bool(args.lgtm),
+            expect_sha=args.expect_sha,
+            delete_source_branch=bool(args.delete_source_branch),
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            _print_merge_summary(res)
+        return 0
+    except GitLabAuthRequiredError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    except GitLabSafetyLockError as e:
+        print(f"[SAFETY_LOCK_BLOCKED] {e}", file=sys.stderr)
+        return 1
+
+
+def _print_merge_summary(res: Dict[str, Any]) -> None:
+    print(f"=== GITLAB MERGE COMPLETE: MR !{res.get('iid', '')} ===")
+    print(f"State                  : {res.get('state')}")
+    print(f"Merge Commit SHA       : {res.get('merge_commit_sha')}")
+    print(
+        f"Source Branch Kept     : {res.get('source_branch_preserved', True)} "
+        f"(unchecked_flag={res.get('source_branch_flag_unchecked', False)}, "
+        f"exists_on_remote={res.get('source_branch_still_exists')})"
+    )
+    if res.get("comment"):
+        print(f"Approved Note URL      : {res['comment'].get('note_url')}")
+    else:
+        print("Approved Note URL      : [skipped — no GitLab comment requested]")
+
+
+def cmd_ship(args: argparse.Namespace) -> int:
+    """
+    1-Shot Post-Approval Closeout across GitLab and/or ClickUp.
+    Respects `--channel auto|gitlab|clickup|both|none` so either or both channels are optional!
+    """
+    parsed = parse_pr_url(args.mr_url)
+    if not parsed:
+        print(f"[ERROR] Unsupported MR/PR URL: {args.mr_url}", file=sys.stderr)
+        return 1
+
+    ch = args.channel
+    do_gitlab = ch in ("auto", "gitlab", "both") and parsed.provider == "gitlab"
+    do_clickup = ch in ("clickup", "both") or (ch == "auto" and bool(args.clickup_file))
+
+    if args.dry_run:
+        if do_clickup:
+            if not args.task or not args.clickup_file:
+                print("[ERROR] ClickUp update requires both `--task` and `--clickup-file`.", file=sys.stderr)
+                return 1
+            snap = inspect_clickup_task(args.task, do_sync=False)
+            ok, errs = validate_clickup_draft(
+                Path(args.clickup_file),
+                target_status=args.status,
+                is_mr_dedicate=snap["is_mr_dedicate"],
+                needs_in_progress_first=snap["needs_in_progress_first"],
+            )
+            if not ok:
+                print("[DRY-RUN FAIL]\n- " + "\n- ".join(errs), file=sys.stderr)
+                return 1
+        print(
+            f"[DRY-RUN PASS] channel={ch} | gitlab_merge={do_gitlab} "
+            f"(gitlab_comment={'file' if args.gitlab_file else ('lgtm' if args.lgtm else ('inline' if args.gitlab_comment_text else 'none'))}, "
+            f"delete_source_branch={bool(args.delete_source_branch)}) | "
+            f"clickup_post={do_clickup} (status={args.status or 'comment-only'})"
+        )
+        return 0
+
+    results: Dict[str, Any] = {"channel": ch, "gitlab": None, "clickup": None}
+
+    if do_gitlab:
+        try:
+            client = GitLabClient(parsed)
+            gl_res = client.approve_and_merge(
+                approved_comment_file=Path(args.gitlab_file) if args.gitlab_file else None,
+                comment_text=args.gitlab_comment_text,
+                lgtm=bool(args.lgtm),
+                expect_sha=args.expect_sha,
+                delete_source_branch=bool(args.delete_source_branch),
+            )
+            results["gitlab"] = gl_res
+        except GitLabAuthRequiredError as e:
+            print(str(e), file=sys.stderr)
+            return 2
+        except GitLabSafetyLockError as e:
+            print(f"[SAFETY_LOCK_BLOCKED] {e}", file=sys.stderr)
+            return 1
+
+    if do_clickup:
+        if not args.task or not args.clickup_file:
+            print("[ERROR] ClickUp update requested without `--task` and `--clickup-file`.", file=sys.stderr)
+            return 1
+        cu_res = post_clickup_update(
+            task_id=args.task,
+            comment_file=Path(args.clickup_file),
+            target_status=args.status,
+            attach_files=args.attach,
+            repo_dir=Path(args.repo).resolve() if args.repo else None,
+        )
+        results["clickup"] = cu_res
+
+    if args.json:
+        print(json.dumps(results, indent=2, ensure_ascii=False))
+    else:
+        if results["gitlab"]:
+            _print_merge_summary(results["gitlab"])
+        if results["clickup"]:
+            print(
+                f"[OK] ClickUp updated for {results['clickup']['task_id']} "
+                f"(status={results['clickup']['status_updated_to'] or 'unchanged'})"
+            )
+    return 0
+
+
+def cmd_clickup_status(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).resolve() if args.repo else None
+    snap = inspect_clickup_task(args.task_id, repo_dir=repo_dir, do_sync=not args.no_sync)
+    print(json.dumps(snap, indent=2, ensure_ascii=False))
+    return 0 if snap["synced"] else 1
+
+
+def cmd_clickup_draft(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).resolve() if args.repo else None
+    out = scaffold_changelog_draft(
+        task_id=args.task_id,
+        kind=args.kind,
+        repo_dir=repo_dir,
+        iid=args.iid,
+        round_num=args.round,
+        mr_url=args.mr_url or "",
+        source_branch=args.source or "",
+        target_branch=args.target or "",
+        short_sha=args.sha or "",
+        checks_summary=args.checks or "",
+        scope_lines=args.scope,
+        focus_lines=args.focus,
+        notes_lines=args.note,
+        pm_query=args.pm or "",
+        extra_hours=args.hours or "",
+        overwrite=args.overwrite,
+    )
+    print(str(out))
+    return 0
+
+
+def cmd_clickup_post(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).resolve() if args.repo else None
+    if args.dry_run:
+        snap = inspect_clickup_task(args.task_id, repo_dir=repo_dir, do_sync=False)
+        ok, errs = validate_clickup_draft(
+            Path(args.file),
+            target_status=args.status,
+            is_mr_dedicate=snap["is_mr_dedicate"],
+            needs_in_progress_first=snap["needs_in_progress_first"],
+        )
+        if not ok:
+            print("ClickUp dry-run validation FAILED:\n- " + "\n- ".join(errs), file=sys.stderr)
+            return 1
+        print(
+            f"[DRY-RUN PASS] {args.file} is valid for ClickUp task {args.task_id} "
+            f"(status={args.status or 'comment-only'})."
+        )
+        return 0
+
+    res = post_clickup_update(
+        task_id=args.task_id,
+        comment_file=Path(args.file),
+        target_status=args.status,
+        attach_files=args.attach,
+        repo_dir=repo_dir,
+    )
+    print(f"[OK] ClickUp updated for {res['task_id']} (status={res['status_updated_to'] or 'unchanged'})")
+    if res.get("output"):
+        print(res["output"])
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="cr.py",
+        description="Portable PR/MR Code Review Orchestrator (1-Shot Review, Bounded Diff, GitLab CDP, ClickUp Bridge)",
+    )
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    # 1. review (1-shot intake + verify for 1 or multiple MRs)
+    p_rv = sub.add_parser("review", help="1-shot intake + ClickUp sync + parallel detached-worktree quality gates (supports multiple URLs)")
+    p_rv.add_argument("mr_urls", nargs="+", help="One or more GitLab MR / GitHub PR / Bitbucket PR URLs")
+    p_rv.add_argument("--repo", help="Explicit local repository path override")
+    p_rv.add_argument("--workspaces-root", help="Workspace root override")
+    p_rv.add_argument("--task", help="Explicit ClickUp Task ID override")
+    p_rv.add_argument("--since-sha", help="Prior reviewed commit SHA for Round N incremental delta")
+    p_rv.add_argument("--no-sync", action="store_true", help="Skip calling task_sync.py --update")
+    p_rv.add_argument("--cmd", action="append", help="Explicit quality command(s) overriding auto-discovery")
+    p_rv.add_argument("--skip-tests", action="store_true", help="Skip unit test suites during quick lint pass")
+    p_rv.add_argument("--json", action="store_true", help="Output pure JSON")
+    p_rv.set_defaults(func=cmd_review)
+
+    # 2. diff (token-budgeted diff viewer)
+    p_df = sub.add_parser("diff", help="Inspect token-budgeted diff or Round N commit delta")
+    p_df.add_argument("target", help="MR/PR URL or local git ref/SHA")
+    p_df.add_argument("--repo", help="Explicit local repository path")
+    p_df.add_argument("--workspaces-root", help="Workspace root override")
+    p_df.add_argument("--base", help="Base branch override")
+    p_df.add_argument("--since-sha", help="Show incremental delta since this commit SHA")
+    p_df.add_argument("--no-fetch", action="store_true", help="Skip git fetch when already fetched in this turn")
+    p_df.add_argument("--stat-only", action="store_true", help="Print only `git diff --stat`")
+    p_df.add_argument("--max-lines", type=int, default=300, help="Maximum diff lines printed (default: 300)")
+    p_df.add_argument("--files", nargs="+", help="Restrict diff to specific file path(s)")
+    p_df.set_defaults(func=cmd_diff)
+
+    # 3. ship (1-shot post-approval merge & optional channel commenting)
+    p_sh = sub.add_parser("ship", help="1-shot approve/uncheck-delete-branch/merge + optional GitLab & ClickUp commenting")
+    p_sh.add_argument("mr_url", help="GitLab MR URL")
+    p_sh.add_argument(
+        "--channel",
+        choices=["auto", "gitlab", "clickup", "both", "none"],
+        default="auto",
+        help="Target channels (default: auto -> GitLab merge + ClickUp only if --clickup-file passed)",
+    )
+    p_sh.add_argument("--gitlab-file", help="Optional Markdown file for GitLab Approved comment")
+    p_sh.add_argument("--gitlab-comment-text", help="Optional inline Markdown text for GitLab Approved comment")
+    p_sh.add_argument("--lgtm", action="store_true", help="Post concise 1-line LGTM comment on GitLab")
+    p_sh.add_argument("--expect-sha", help="Exact reviewed commit SHA required before merge")
+    p_sh.add_argument("--delete-source-branch", action="store_true", default=False, help="Delete source branch on merge (default: False)")
+    p_sh.add_argument("--task", help="ClickUp Task ID (when updating ClickUp)")
+    p_sh.add_argument("--clickup-file", help="Optional ClickUp changelog file inside tasks/<ID>/evidence/changelog/")
+    p_sh.add_argument("--status", help="Target ClickUp status (e.g. 'internal reviewed/merged')")
+    p_sh.add_argument("--attach", help="Comma-separated attachment files for ClickUp")
+    p_sh.add_argument("--repo", help="Optional local repository path")
+    p_sh.add_argument("--dry-run", action="store_true", help="Validate channel configuration and ClickUp rules without mutating remotes")
+    p_sh.add_argument("--json", action="store_true", help="Output pure JSON")
+    p_sh.set_defaults(func=cmd_ship)
+
+    # 4. intake
+    p_in = sub.add_parser("intake", help="Resolve MR/PR URL -> local repo -> ClickUp task ID -> synced ticket & specs")
+    p_in.add_argument("mr_url", help="Full GitLab MR / GitHub PR / Bitbucket PR URL")
+    p_in.add_argument("--repo", help="Explicit local repository path override")
+    p_in.add_argument("--workspaces-root", help="Root folder containing cloned repositories")
+    p_in.add_argument("--task", help="Explicit ClickUp Task ID override")
+    p_in.add_argument("--no-sync", action="store_true", help="Skip running task_sync.py --update")
+    p_in.add_argument("--json", action="store_true", help="Output pure JSON")
+    p_in.set_defaults(func=cmd_intake)
+
+    # 5. verify
+    p_vf = sub.add_parser("verify", help="Run isolated detached-worktree mergeability, hygiene & parallel quality gates")
+    p_vf.add_argument("target", help="MR/PR URL or local git ref/SHA")
+    p_vf.add_argument("--repo", help="Explicit local repository path")
+    p_vf.add_argument("--workspaces-root", help="Root folder containing cloned repositories")
+    p_vf.add_argument("--base", help="Target/base branch override")
+    p_vf.add_argument("--source", help="Source branch override")
+    p_vf.add_argument("--since-sha", help="Prior reviewed commit SHA for Round 2+ delta reporting")
+    p_vf.add_argument("--cmd", action="append", help="Explicit quality command(s) overriding auto-discovery")
+    p_vf.add_argument("--skip-tests", action="store_true", help="Skip unit test suites during quick lint pass")
+    p_vf.add_argument("--task", help="ClickUp Task ID to store verification JSON receipt under evidence/.probes/")
+    p_vf.add_argument("--json", action="store_true", help="Output pure JSON")
+    p_vf.set_defaults(func=cmd_verify)
+
+    # 6. gitlab-login & gitlab-sync-chrome
+    p_gl_login = sub.add_parser("gitlab-login", help="Open Chrome window to sign in to GitLab once")
+    p_gl_login.add_argument("--url", default=None, help="GitLab instance origin URL (auto-inferred from git remote/config if omitted)")
+    p_gl_login.set_defaults(func=cmd_gitlab_login)
+
+    p_gl_sync = sub.add_parser("gitlab-sync-chrome", help="Sync GitLab session cookies from system Chrome profile")
+    p_gl_sync.add_argument("--profile", default=None, help="System Chrome profile folder name")
+    p_gl_sync.set_defaults(func=cmd_gitlab_sync_chrome)
+
+    # 7. gitlab-inspect
+    p_gl_ins = sub.add_parser("gitlab-inspect", help="Fetch GitLab MR metadata, approvals, and existing review notes")
+    p_gl_ins.add_argument("mr_url", help="GitLab MR URL")
+    p_gl_ins.set_defaults(func=cmd_gitlab_inspect)
+
+    # 8. gitlab-comment
+    p_gl_cmt = sub.add_parser("gitlab-comment", help="Post deduplicated review comment to GitLab MR (file or inline text)")
+    p_gl_cmt.add_argument("mr_url", help="GitLab MR URL")
+    grp_cmt = p_gl_cmt.add_mutually_exclusive_group(required=True)
+    grp_cmt.add_argument("--file", help="Path to validated Markdown draft file")
+    grp_cmt.add_argument("--comment-text", help="Inline Markdown comment text")
+    p_gl_cmt.add_argument("--json", action="store_true", help="Output pure JSON")
+    p_gl_cmt.set_defaults(func=cmd_gitlab_comment)
+
+    # 9. gitlab-approve-merge
+    p_gl_mrg = sub.add_parser(
+        "gitlab-approve-merge",
+        help="SHA-locked GitLab optional-comment + approve + uncheck-delete-branch + merge",
+    )
+    p_gl_mrg.add_argument("mr_url", help="GitLab MR URL")
+    p_gl_mrg.add_argument("--file", default=None, help="Optional path to Approved/LGTM Markdown draft file")
+    p_gl_mrg.add_argument("--comment-text", default=None, help="Optional inline comment text")
+    p_gl_mrg.add_argument("--lgtm", action="store_true", help="Post concise 1-line LGTM comment if --file/--comment-text not given")
+    p_gl_mrg.add_argument("--expect-sha", help="Exact reviewed commit SHA required to match remote HEAD before merge")
+    p_gl_mrg.add_argument(
+        "--delete-source-branch",
+        action="store_true",
+        default=False,
+        help="Delete source branch on merge (DEFAULT: False — explicitly unchecks Delete source branch if ticked)",
+    )
+    p_gl_mrg.add_argument("--json", action="store_true", help="Output pure JSON")
+    p_gl_mrg.set_defaults(func=cmd_gitlab_approve_merge)
+
+    # 10. clickup-status
+    p_cu_st = sub.add_parser("clickup-status", help="Inspect ClickUp task status, salutations, budget & governance flags")
+    p_cu_st.add_argument("task_id", help="ClickUp Task ID")
+    p_cu_st.add_argument("--repo", help="Optional local repository path")
+    p_cu_st.add_argument("--no-sync", action="store_true", help="Read cached ticket without calling task_sync.py --update")
+    p_cu_st.set_defaults(func=cmd_clickup_status)
+
+    # 11. clickup-draft
+    p_cu_dr = sub.add_parser("clickup-draft", help="Optionally scaffold standardized review/changelog Markdown inside evidence/changelog/")
+    p_cu_dr.add_argument("task_id", help="ClickUp Task ID")
+    p_cu_dr.add_argument("--kind", required=True, choices=["review", "re-review", "approved", "merged", "pm-et"])
+    p_cu_dr.add_argument("--repo", help="Optional local repository path")
+    p_cu_dr.add_argument("--iid", type=int, help="MR IID or PR number")
+    p_cu_dr.add_argument("--round", type=int, default=2, help="Re-review round number (default: 2)")
+    p_cu_dr.add_argument("--mr-url", help="Full MR/PR URL")
+    p_cu_dr.add_argument("--source", help="Source branch name")
+    p_cu_dr.add_argument("--target", help="Target branch name")
+    p_cu_dr.add_argument("--sha", help="Reviewed or merged short commit SHA")
+    p_cu_dr.add_argument("--checks", help="Summary of automated quality gates passed")
+    p_cu_dr.add_argument("--scope", action="append", help="Bullet line(s) for Scope / resolved items")
+    p_cu_dr.add_argument("--focus", action="append", help="Bullet line(s) for Review focus")
+    p_cu_dr.add_argument("--note", action="append", help="Bullet line(s) for follow-up / pre-release notes")
+    p_cu_dr.add_argument("--pm", help="PM name or handle for pm-et draft")
+    p_cu_dr.add_argument("--hours", help="Extra hours requested for spec gap (e.g. '1.5h FE')")
+    p_cu_dr.add_argument("--overwrite", action="store_true", help="Overwrite existing draft file")
+    p_cu_dr.set_defaults(func=cmd_clickup_draft)
+
+    # 12. clickup-post
+    p_cu_po = sub.add_parser("clickup-post", help="Validate draft against KPI/path rules and execute task_sync.py")
+    p_cu_po.add_argument("task_id", help="ClickUp Task ID")
+    p_cu_po.add_argument("--file", required=True, help="Path to approved Markdown file inside tasks/<ID>/evidence/changelog/")
+    p_cu_po.add_argument("--status", help="Target ClickUp status (e.g. 'internal reviewed/merged')")
+    p_cu_po.add_argument("--attach", help="Comma-separated attachment file paths to upload via task_sync.py --attach")
+    p_cu_po.add_argument("--repo", help="Optional local repository path")
+    p_cu_po.add_argument("--dry-run", action="store_true", help="Validate draft and sequence rules without posting")
+    p_cu_po.set_defaults(func=cmd_clickup_post)
+
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

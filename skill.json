@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "name": "pr-code-review",
+  "version": "2.1.0",
+  "description": "Portable, stack-agnostic Lead PR/MR code review orchestrator with 1-shot parallel worktree verification, batched headless CDP GitLab automation, explicit uncheck of Delete source branch, optional multi-channel commenting, and ClickUp task-sync governance.",
+  "author": "Antigravity Engineering",
+  "license": "MIT",
+  "environment": {
+    "python": ">=3.10.0",
+    "browser": "Chrome / Chromium (headless raw CDP support)"
+  },
+  "structure": {
+    "root": "skills/pr-code-review",
+    "directories": {
+      "config": "config/",
+      "scripts": "scripts/",
+      "references": "references/",
+      "tests": "tests/"
+    }
+  },
+  "tools": [
+    {
+      "name": "cr",
+      "entrypoint": "scripts/cr.py",
+      "description": "Unified CLI orchestrator wrapping 1-shot review, token-budgeted diff, 1-shot ship (optional GitLab/ClickUp channels), intake, verify, gitlab-*, and clickup-*.",
+      "args": [
+        "<review|diff|ship|intake|verify|gitlab-login|gitlab-sync-chrome|gitlab-inspect|gitlab-comment|gitlab-approve-merge|clickup-status|clickup-draft|clickup-post>",
+        "[TARGET]",
+        "[OPTIONS]"
+      ]
+    },
+    {
+      "name": "env_paths",
+      "entrypoint": "scripts/env_paths.py",
+      "description": "Portable cross-OS environment & sibling skill/workspace resolver with zero hardcoded usernames or machine paths.",
+      "args": []
+    },
+    {
+      "name": "repo_resolver",
+      "entrypoint": "scripts/repo_resolver.py",
+      "description": "Parses GitLab/GitHub/Bitbucket PR/MR URLs, resolves local repositories via git remotes, and deterministically extracts ClickUp Task IDs.",
+      "args": []
+    },
+    {
+      "name": "context_radar",
+      "entrypoint": "scripts/context_radar.py",
+      "description": "Cross-feature sibling caller, custom event contract, CSS stacking/specificity, and HTML/a11y trap radar.",
+      "args": []
+    },
+    {
+      "name": "diff_risk_audit",
+      "entrypoint": "scripts/diff_risk_audit.py",
+      "description": "Standalone diff-scoped security, infinite loop, O(n^2) complexity, N+1 I/O, and reliability scanner on added (+) lines.",
+      "args": []
+    },
+    {
+      "name": "worktree_verify",
+      "entrypoint": "scripts/worktree_verify.py",
+      "description": "Parallel isolated detached-worktree mergeability, blacklist/secret/identity scan, token-budgeted diffing, and stack-auto-discovered quality gate runner.",
+      "args": []
+    },
+    {
+      "name": "gitlab_cdp",
+      "entrypoint": "scripts/gitlab_cdp.py",
+      "description": "Dual-transport GitLab REST API v4 + batched headless Chrome raw WebSocket CDP client with explicit pre-merge unchecking of Delete source branch, SHA lock, and optional comment deduplication.",
+      "args": []
+    },
+    {
+      "name": "clickup_bridge",
+      "entrypoint": "scripts/clickup_bridge.py",
+      "description": "Portable bridge to task-sync-tool enforcing ClickUp Sequential Status Flow, MR-dedicate exemption, Vietnamese salutations, and zero-local-path validation.",
+      "args": []
+    }
+  ]
+}

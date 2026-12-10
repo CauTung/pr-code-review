@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""
+Portable Environment & Path Resolver (`scripts/env_paths.py`).
+
+Resolves skill siblings (`process-task`), `task-sync-tool`, workspace roots,
+credentials directories, browser binaries/profiles, and optional `forbidden_identity_terms`
+dynamically on ANY machine (Linux / macOS / Windows) with ZERO hardcoded usernames or hosts.
+
+Resolution priority (highest first):
+1. Explicit CLI arguments
+2. Environment variables (`CR_WORKSPACES_ROOT`, `TASK_SYNC_ROOT`, `CR_PROCESS_TASK_ROOT`,
+   `CR_CREDENTIALS_DIR`, `CR_GITLAB_URL`, `CHROME_BIN`, `CR_FORBIDDEN_IDENTITY_TERMS`)
+3. Machine-local untracked `config/local.json` (copy from `config/local.example.json`)
+4. Automatic relative discovery (sibling skills, `task-sync-tool/config.json`, `Path.cwd()` parent)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from typing import Dict, List, Optional
+import urllib.parse
+
+SKILL_ROOT = Path(__file__).resolve().parent.parent
+LOCAL_CONFIG_FILE = SKILL_ROOT / "config" / "local.json"
+
+
+def load_local_config() -> Dict[str, object]:
+    if LOCAL_CONFIG_FILE.is_file():
+        try:
+            data = json.loads(LOCAL_CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def _expand(p: str) -> Optional[Path]:
+    raw = (p or "").strip()
+    if not raw:
+        return None
+    return Path(os.path.expandvars(raw)).expanduser()
+
+
+def resolve_process_task_root() -> Optional[Path]:
+    """Locate sibling/installed `process-task` skill dynamically without hardcoded user paths."""
+    cfg = load_local_config()
+    candidates: List[Optional[Path]] = [
+        _expand(os.environ.get("CR_PROCESS_TASK_ROOT", "")),
+        _expand(str(cfg.get("process_task_root") or "")),
+        SKILL_ROOT.parent / "process-task",
+        Path.home() / ".gemini" / "config" / "skills" / "process-task",
+        Path.home() / ".agents" / "skills" / "process-task",
+    ]
+    for c in candidates:
+        if c and c.is_dir() and (c / "scripts").is_dir():
+            return c.resolve()
+    return None
+
+
+def resolve_workspaces_roots(explicit_root: Optional[str] = None) -> List[Path]:
+    """Return ordered list of existing workspace root directories containing git repos."""
+    roots: List[Path] = []
+
+    def _add(p: Optional[Path]) -> None:
+        if not p:
+            return
+        try:
+            rp = p.resolve()
+        except Exception:
+            rp = p
+        if rp.is_dir() and rp not in roots:
+            roots.append(rp)
+
+    if explicit_root:
+        _add(_expand(explicit_root))
+
+    env_roots = os.environ.get("CR_WORKSPACES_ROOT") or os.environ.get("PT_WORKSPACES_ROOT") or ""
+    for part in env_roots.split(os.pathsep):
+        _add(_expand(part))
+
+    cfg = load_local_config()
+    raw_cfg_roots = cfg.get("workspaces_roots") or []
+    if isinstance(raw_cfg_roots, list):
+        for item in raw_cfg_roots:
+            _add(_expand(str(item)))
+
+    # Also inherit `workspaces_roots` from sibling `process-task/config/local.json` if present
+    pt_root = resolve_process_task_root()
+    if pt_root:
+        pt_local = pt_root / "config" / "local.json"
+        if pt_local.is_file():
+            try:
+                pt_cfg = json.loads(pt_local.read_text(encoding="utf-8"))
+                for item in (pt_cfg.get("workspaces_roots") or []):
+                    _add(_expand(str(item)))
+            except Exception:
+                pass
+
+    # Infer from current git repo parent or cwd
+    cwd = Path.cwd()
+    _add(cwd.parent)
+    _add(cwd)
+
+    # Standard developer workspace conventions (added only if they actually exist on this machine)
+    for standard in (
+        Path.home() / "work",
+        Path.home() / "projects",
+        Path.home() / "workspace",
+        Path.home() / "code",
+        Path.home() / "dev",
+        Path("/var/www/html"),
+    ):
+        _add(standard)
+
+    return roots
+
+
+def resolve_task_sync_root() -> Optional[Path]:
+    """Locate `task-sync-tool` installation dynamically across env, config, and workspace roots."""
+    cfg = load_local_config()
+    direct_candidates: List[Optional[Path]] = [
+        _expand(os.environ.get("TASK_SYNC_ROOT", "")),
+        _expand(str(cfg.get("task_sync_root") or "")),
+    ]
+    for c in direct_candidates:
+        if c and (c / "task_sync.py").is_file():
+            return c.resolve()
+
+    for bin_name in ("task-sync.py", "task_sync.py"):
+        found = shutil.which(bin_name)
+        if found:
+            parent = Path(found).resolve().parent
+            if (parent / "task_sync.py").is_file():
+                return parent
+
+    for root in resolve_workspaces_roots():
+        for folder_name in ("task-sync-tool", "task-sync"):
+            cand = root / folder_name
+            if (cand / "task_sync.py").is_file():
+                return cand.resolve()
+
+    return None
+
+
+def load_task_sync_config() -> dict:
+    ts_root = resolve_task_sync_root()
+    if not ts_root:
+        return {}
+    cfg_file = ts_root / "config.json"
+    if cfg_file.is_file():
+        try:
+            return json.loads(cfg_file.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def resolve_credentials_dir(provider: Optional[str] = None) -> Optional[Path]:
+    """Locate central credentials directory (optionally scoped to a provider subdir)."""
+    cfg = load_local_config()
+    ts_cfg = load_task_sync_config()
+
+    base_candidates: List[Optional[Path]] = [
+        _expand(os.environ.get("CR_CREDENTIALS_DIR", "")),
+        _expand(str(cfg.get("credentials_dir") or "")),
+        _expand(str(ts_cfg.get("credentials_dir") or "")),
+    ]
+    for ws in resolve_workspaces_roots():
+        base_candidates.append(ws / "credentials")
+    base_candidates.append(Path.home() / ".config" / "pr-code-review" / "credentials")
+
+    for base in base_candidates:
+        if not base or not base.is_dir():
+            continue
+        if provider:
+            sub = base / provider
+            if sub.is_dir():
+                return sub.resolve()
+        else:
+            return base.resolve()
+    return None
+
+
+def resolve_forbidden_identity_terms() -> List[str]:
+    """
+    Load optional agency/internal confidentiality terms from `config/local.json`,
+    env `CR_FORBIDDEN_IDENTITY_TERMS` (comma-separated), or sibling `process-task/config/local.json`.
+    Never hardcodes organization-specific names in tracked skill code.
+    """
+    terms: List[str] = []
+
+    env_val = (os.environ.get("CR_FORBIDDEN_IDENTITY_TERMS") or "").strip()
+    if env_val:
+        terms.extend(t.strip() for t in env_val.split(",") if t.strip())
+
+    cfg = load_local_config()
+    raw = cfg.get("forbidden_identity_terms") or []
+    if isinstance(raw, list):
+        terms.extend(str(t).strip() for t in raw if str(t).strip())
+
+    pt_root = resolve_process_task_root()
+    if pt_root:
+        pt_local = pt_root / "config" / "local.json"
+        if pt_local.is_file():
+            try:
+                pt_cfg = json.loads(pt_local.read_text(encoding="utf-8"))
+                for t in (pt_cfg.get("forbidden_identity_terms") or []):
+                    s = str(t).strip()
+                    if s:
+                        terms.append(s)
+            except Exception:
+                pass
+
+    seen = set()
+    out: List[str] = []
+    for t in terms:
+        k = t.lower()
+        if k not in seen:
+            seen.add(k)
+            out.append(t)
+    return out
+
+
+def resolve_default_gitlab_origin(repo_dir: Optional[Path] = None) -> Optional[str]:
+    """Infer default GitLab origin URL from env, local config, or current repo git remote."""
+    env_url = (os.environ.get("CR_GITLAB_URL") or "").strip()
+    if env_url:
+        return env_url.rstrip("/")
+
+    cfg = load_local_config()
+    cfg_url = str(cfg.get("default_gitlab_url") or "").strip()
+    if cfg_url:
+        return cfg_url.rstrip("/")
+
+    target = repo_dir or Path.cwd()
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(target), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if res.returncode == 0:
+            rem = res.stdout.strip()
+            if "://" in rem:
+                u = urllib.parse.urlparse(rem)
+                if u.hostname and "gitlab" in u.hostname.lower():
+                    return f"{u.scheme or 'https'}://{u.hostname}"
+            elif ":" in rem and not rem.startswith("/"):
+                host = rem.split(":", 1)[0].split("@")[-1]
+                if "gitlab" in host.lower():
+                    return f"https://{host}"
+    except Exception:
+        pass
+    return None
+
+
+def resolve_chrome_bin() -> str:
+    """Cross-platform Chrome / Chromium binary discovery (Linux, macOS, Windows)."""
+    for env_key in ("BROWSER_CHROME", "CHROME_BIN"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            found = shutil.which(val) or (val if Path(val).is_file() else None)
+            if found:
+                return found
+
+    if sys.platform == "darwin":
+        mac_paths = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            str(Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        ]
+        for mp in mac_paths:
+            if Path(mp).is_file():
+                return mp
+    elif sys.platform.startswith("win"):
+        win_paths = [
+            os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
+        ]
+        for wp in win_paths:
+            if Path(wp).is_file():
+                return wp
+
+    for cand in ("google-chrome-stable", "google-chrome", "chromium-browser", "chromium", "chrome"):
+        found = shutil.which(cand)
+        if found:
+            return found
+
+    raise FileNotFoundError("Chrome / Chromium binary not found. Set CHROME_BIN or install Google Chrome.")
+
+
+def resolve_system_chrome_user_data_dir() -> Optional[Path]:
+    """Cross-platform system Chrome User Data directory discovery."""
+    if sys.platform == "darwin":
+        p = Path.home() / "Library" / "Application Support" / "Google" / "Chrome"
+    elif sys.platform.startswith("win"):
+        local_app = os.environ.get("LOCALAPPDATA") or ""
+        p = Path(local_app) / "Google" / "Chrome" / "User Data" if local_app else Path("__none__")
+    else:
+        p = Path.home() / ".config" / "google-chrome"
+    return p if p.is_dir() else None
+
+
+def resolve_review_chrome_profile_dir() -> Path:
+    return Path.home() / ".gemini" / "browser-profiles" / "pr-code-review"

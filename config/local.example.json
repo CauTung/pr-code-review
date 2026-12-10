@@ -1,0 +1,9 @@
+{
+  "workspaces_roots": [],
+  "task_sync_root": "",
+  "process_task_root": "",
+  "credentials_dir": "",
+  "default_gitlab_url": "",
+  "chrome_source_profile": "",
+  "forbidden_identity_terms": []
+}

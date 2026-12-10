@@ -1,0 +1,44 @@
+# Universal Platform-Native & Existing-Codebase Lenses (`references/platform_lenses.md`)
+
+Always apply **Section 0** regardless of tech stack (works for any platform — current or future: Mobile, Odoo, WooCommerce, SFCC, Go/Rust, IaC, Browser Extensions, AI pipelines, etc.). Only read a **Common Stack Quick-Ref (Sections 1–5)** if it matches `Detected Stack:` from `cr.py`.
+
+---
+
+## 0. Universal Platform-Native & Existing-Codebase Mindset (ANY Stack)
+
+1. **Native OOTB Capability Check (Verify Before Approving Custom Code)**:
+   - Before accepting custom JS/CSS/backend workarounds, ask: *"Does the platform, framework, CMS, or base theme already support this out-of-the-box?"* (native config/Admin toggle, built-in API/hook, native HTML/CSS primitive, official SDK method).
+   - Check the repository's installed vendor/framework source or official docs when uncertain — never approve 200 lines of fragile custom code for a 2-line native platform feature.
+2. **Sanctioned Extension Points (Never Hack Core/Vendor)**:
+   - Verify the PR extends behavior via the platform's official extension mechanism (plugins/interceptors, theme blocks/sections, middleware, hooks, DI, slots) rather than patching core/vendor files or relying on brittle DOM/CSS overrides.
+3. **Execution, Rendering & Cache Boundaries**:
+   - Check server vs client, build-time vs runtime, and CDN / Full-Page Cache / ISR boundaries: keep secrets and heavy SDKs off client bundles, avoid breaking page-wide caching for per-user state, and lazy-load hidden secondary UI off the critical path.
+4. **Data, Schema & Upgrade Longevity**:
+   - Enforce the platform's declarative migrations, typed schemas/contracts, editor/lifecycle hooks, and locale/routing/currency APIs so live merchant/user data survives future upgrades and zero-downtime rollbacks.
+5. **Existing-Codebase First (Greenfield vs Brownfield Calibration)**:
+   - *Reuse Before Inventing*: Audit existing repo helpers, tokens, event bus, and services before allowing new abstractions.
+   - *Greenfield*: New modules built from scratch must be 100% data-driven and idiomatic.
+   - *Brownfield*: Surgical edits in legacy files should match the local paradigm to keep diffs small, safe, and easy to roll back — never demand unrelated legacy rewrites inside a scoped ticket.
+
+---
+
+## Common Stack Quick-Ref Examples *(Load ONLY the matching `Detected Stack`; for all other stacks apply Section 0 + `AGENTS.md` + official platform docs)*
+
+### 1. Shopify Online Store 2.0
+- **OOTB & Server-First Liquid**: Keep initial HTML/prices/variants in Liquid + lightweight progressive Web Components; use native Markets/Localization, Metaobjects/Metafields, `routes.*`, and `pages[handle].url` before hardcoding URLs or building custom JS mirrors.
+- **Lazy Fragments (`?section_id=`)**: Keep hidden modals/quick-views off initial DOM and fetch via Section Rendering API on demand.
+- **Theme Composition & Editor Lifecycle**: Prefer Theme Blocks (`blocks/`, `{% content_for 'blocks' %}`) over flat numbered settings for repeatable items; verify `"enabled_on"` / `"presets"`, `request.design_mode` placeholders, `shopify:section:*` / `shopify:block:select` cleanup, `| escape` on staff-editable text, and untouched Horizon/base vendor files.
+
+### 2. Magento 2 / Adobe Commerce
+- **Sanctioned DI Extensibility**: Prefer `before`/`after` Plugins over `around`; avoid `<preference>` core overrides and direct `ObjectManager::getInstance()`; inject via `ArgumentInterface` ViewModels rather than bloated Blocks.
+- **FPC / Varnish Safety**: NEVER place `cacheable="false"` on shared layout blocks; use CustomerData private sections (`customer-data.js`) for user-specific state.
+- **Data & Collections**: Use declarative `db_schema.xml`, Service Contracts / SearchCriteria pagination, and batch queries instead of `$model->load()` in loops.
+
+### 3. BigCommerce Stencil
+- **Front-Matter & Native APIs**: Scope template YAML Front-Matter tightly and use `@bigcommerce/stencil-utils` / paginated Storefront GraphQL over DOM scraping; prefer `{{var}}` over raw `{{{var}}}` and preserve `{{{region name="..."}}}` hooks.
+
+### 4. Modern Frontend / Headless (Next.js / React / Vue / TypeScript)
+- **Server vs Client Boundary**: Keep secrets, private SDKs, and heavy transforms on server routes/components; minimize `'use client'` boundaries; prefer native Web Platform APIs (`modern-web-guidance`) over new packages; keep cache/revalidation tags synced with mutations.
+
+### 5. Backend APIs / Laravel / Python / Databases
+- **Queries, Migrations & Boundaries**: Eager-load relations against N+1, index new filter/sort columns, paginate lists, push slow external I/O to queues, use expand-and-contract zero-downtime migrations, centralize AuthZ in framework Policies/Middleware, wrap multi-step writes in transactions, and require idempotency keys on retries/webhooks.
