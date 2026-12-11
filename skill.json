@@ -15,6 +15,7 @@
       "config": "config/",
       "scripts": "scripts/",
       "references": "references/",
+      "resources": "resources/",
       "tests": "tests/"
     }
   },

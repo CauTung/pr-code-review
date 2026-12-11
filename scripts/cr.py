@@ -707,6 +707,12 @@ def _print_verify_summary(r: Dict[str, Any], compact_files: bool = False) -> Non
                 print(f"  Custom Events   : {', '.join(evs[:6])}" + (f" (peers: {', '.join(ev_peers[:5])})" if ev_peers else ""))
             for h_item in hints[:8]:
                 print(f"  - [{h_item['category']}] {h_item['file']}:{h_item['line']} — {h_item['detail']}")
+    if r.get("adversarial_probes"):
+        print("Adversarial Probes:")
+        for grp in r["adversarial_probes"][:4]:
+            print(f"  - [{grp['id']}] {grp['surface']}:")
+            for p_txt in (grp.get("probes") or [])[:2]:
+                print(f"      * {p_txt}")
     if compact_files and diff.get("files"):
         src_files = [f for f in diff["files"] if not is_generated_path(f["path"])]
         gen_files = [f for f in diff["files"] if is_generated_path(f["path"])]

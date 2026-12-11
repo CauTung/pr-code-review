@@ -12,6 +12,7 @@
 - **Delegated Merge Verify, Config-Driven Diff Risks & Secret Masking ([scripts/gitlab_cdp.py](scripts/gitlab_cdp.py), [scripts/diff_risk_audit.py](scripts/diff_risk_audit.py), [scripts/worktree_verify.py](scripts/worktree_verify.py), [config/local.example.json](config/local.example.json)):**
   - Added `cr.py verify-merge --expect-sha` to confirm merged commit / parent chain SHA and source branch preservation when merges are delegated.
   - Added generic config-driven `WARN` rules (`generated_artifact_patterns`, `production_origins`, `risk_rule_packs`, placeholder/fake-data/TODO detection, and `File Scope` drift detection).
+  - Added `resources/` (`rule_packs/*.json` auto-loaded by `Detected Stack`, SSOT `templates/*.md` loaded by `findings.py` / `clickup_bridge.py`, and `data/adversarial_probes.json` surfaced in `cr.py review`).
   - Masked token-like strings across CLI output, gate tails, error messages, and `.probes/*.json` receipts.
 
 ## `v2.2.0` — `2026-12-11`

@@ -26,9 +26,16 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from context_radar import scan_context_radar
-from diff_risk_audit import detect_scope_drift, scan_diff_risks
+from diff_risk_audit import detect_scope_drift, extract_added_hunks, scan_diff_risks
 from env_paths import resolve_forbidden_identity_terms, resolve_process_task_root, resolve_review_settings
-from findings import detect_ui_files, mask_obj, mask_secrets, render_verification_block
+from findings import (
+    detect_ui_files,
+    mask_obj,
+    mask_secrets,
+    render_verification_block,
+    select_adversarial_probes,
+)
+from repo_resolver import detect_repo_stack
 
 BLACKLIST_PREFIXES = (
     "tasks/",
@@ -867,10 +874,11 @@ def run_worktree_verification(
         env["GITHUB_BASE_REF"] = clean_target
 
         # Run diff_risk_scan + context_radar + all independent quality gates concurrently
+        detected_stacks = detect_repo_stack(repo_dir)
         max_workers = min(6, max(2, len(cmds) + 2))
         context_radar_result: Optional[Dict[str, Any]] = None
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            dr_future = pool.submit(scan_diff_risks, repo_dir, base_ref, head_sha)
+            dr_future = pool.submit(scan_diff_risks, repo_dir, base_ref, head_sha, detected_stacks)
             cr_future = pool.submit(scan_context_radar, repo_dir, base_ref, head_sha, changed_paths)
             gate_futures = [pool.submit(_exec_single_gate, lbl, cmd, wt_dir, env, changed_paths) for lbl, cmd in cmds]
 
@@ -888,6 +896,14 @@ def run_worktree_verification(
     review_cfg = resolve_review_settings()
     ui_files = detect_ui_files(changed_paths, review_cfg.get("ui_path_patterns") or [])  # type: ignore[arg-type]
     ui_affecting = bool(ui_files)
+
+    added_blob = ""
+    try:
+        added_hunks = extract_added_hunks(repo_dir, base_ref, head_sha)
+        added_blob = "\n".join(txt for lines in added_hunks.values() for _, txt in lines)
+    except Exception:
+        added_blob = ""
+    adversarial_probes = select_adversarial_probes(changed_paths, added_blob)
 
     if declared_file_scope:
         drift_paths = detect_scope_drift(changed_paths, declared_file_scope)
@@ -933,6 +949,7 @@ def run_worktree_verification(
         "hygiene": hygiene_info,
         "diff_risk_scan": diff_risk_result,
         "context_radar": context_radar_result,
+        "adversarial_probes": adversarial_probes,
         "quality_gates": quality_results,
     }
     receipt["verification_block"] = render_verification_block(receipt)

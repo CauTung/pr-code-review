@@ -240,6 +240,7 @@ REVIEW_SETTING_DEFAULTS: Dict[str, object] = {
     "recurring_window_days": 14,
     "recurring_threshold": 2,
     "ui_path_patterns": DEFAULT_UI_PATH_PATTERNS,
+    "builtin_rule_packs": "auto",
     "generated_artifact_patterns": [],
     "production_origins": [],
     "risk_rule_packs": [],
@@ -258,6 +259,9 @@ def resolve_review_settings() -> Dict[str, object]:
         if key in review_cfg:  # type: ignore[operator]
             val = review_cfg[key]  # type: ignore[index]
             if key == "ui_path_patterns" and isinstance(val, list) and not val:
+                continue
+            if key == "builtin_rule_packs" and isinstance(val, (str, list)):
+                out[key] = val.strip() if isinstance(val, str) else val
                 continue
             if isinstance(default, list) and isinstance(val, list):
                 out[key] = val

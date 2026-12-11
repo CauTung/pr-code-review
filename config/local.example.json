@@ -13,6 +13,7 @@
     "recurring_window_days": 14,
     "recurring_threshold": 2,
     "ui_path_patterns": [],
+    "builtin_rule_packs": "auto",
     "generated_artifact_patterns": [],
     "production_origins": [],
     "risk_rule_packs": []

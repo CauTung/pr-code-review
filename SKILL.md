@@ -87,9 +87,10 @@ $CR ship <MR_URL> --channel <auto|gitlab|clickup|both|none> [--gitlab-file FILE 
 5. **Recurring-Pattern Loop**:
    - When `$CR review` surfaces `Recurring Cat` (`>= recurring_threshold` MRs in `recurring_window_days`), draft 1 concise rule for `tasks/CONSTRAINTS.md` or the project's pre-PR checklist (tagging automatable gaps `guardrail-gap`) and wait for approval per Hard-Gate #5.
 
-## 3. References
+## 3. References & Resources
 
 - [`references/platform_lenses.md`](references/platform_lenses.md) — Universal Stack-Agnostic Lens (§0), 5 stack quick-refs, and config-driven diff-risk rule packs (`review.*`).
 - [`references/review_checklist.md`](references/review_checklist.md) — Sibling audit, state-transition walkthrough, Merge-Blocking Test criteria, 3-bucket evidence matrix, recurring taxonomy, and Dev Bug vs Spec Gap rules.
 - [`references/comment_templates.md`](references/comment_templates.md) — Canonical `findings.md` SSOT workflow, channel de-duplication, Verdict-first Templates A–E, and 4-line finding shape.
-- [`config/local.example.json`](config/local.example.json) — Machine-local paths, `forbidden_identity_terms`, and `review` knobs (`comment_language`, `clickup_max_lines`, `must_fix_soft_cap`, `ui_path_patterns`, `risk_rule_packs`).
+- [`resources/README.md`](resources/README.md) — Built-in stack `rule_packs/*.json`, SSOT `templates/*.md`, and `data/adversarial_probes.json`.
+- [`config/local.example.json`](config/local.example.json) — Machine-local paths, `forbidden_identity_terms`, and `review` knobs (`comment_language`, `clickup_max_lines`, `must_fix_soft_cap`, `ui_path_patterns`, `builtin_rule_packs`, `risk_rule_packs`).

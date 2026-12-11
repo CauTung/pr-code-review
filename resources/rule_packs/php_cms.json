@@ -1,0 +1,36 @@
+{
+  "name": "php_cms",
+  "description": "Generic PHP / Laravel / WordPress / Magento 2 safety and query warnings",
+  "stack_match": ["PHP", "Laravel / PHP", "Magento 2 / Adobe Commerce"],
+  "generated_artifact_patterns": [],
+  "rules": [
+    {
+      "id": "PHP_JSON_ENCODE_NO_HEX_TAG",
+      "path_glob": ["*.php"],
+      "pattern": "\\b(?:wp_)?json_encode\\s*\\((?![^)]*JSON_HEX_TAG)",
+      "message": "`json_encode()` without `JSON_HEX_TAG`; if emitted inside HTML/JSON-LD `<script>`, include `JSON_HEX_TAG`.",
+      "severity": "WARN"
+    },
+    {
+      "id": "WP_UNBOUNDED_POSTS_QUERY",
+      "path_glob": ["*.php"],
+      "pattern": "['\"]posts_per_page['\"]\\s*=>\\s*-1\\b",
+      "message": "Unbounded `posts_per_page => -1` query; set a safe upper bound or paginate.",
+      "severity": "WARN"
+    },
+    {
+      "id": "WP_GLOBAL_OBJECT_CACHE_OVERWRITE",
+      "path_glob": ["*.php"],
+      "pattern": "\\bwp_cache_set\\s*\\(",
+      "message": "`wp_cache_set()` writes to shared persistent object cache; verify key includes locale/tenant to prevent cross-request races.",
+      "severity": "WARN"
+    },
+    {
+      "id": "MAGENTO_OBJECT_MANAGER_DIRECT",
+      "path_glob": ["*.php"],
+      "pattern": "ObjectManager::getInstance\\s*\\(",
+      "message": "Direct `ObjectManager::getInstance()` bypasses constructor DI.",
+      "severity": "WARN"
+    }
+  ]
+}

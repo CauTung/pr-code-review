@@ -1,0 +1,57 @@
+[
+  {
+    "id": "css_containment",
+    "surface": "Untrusted HTML/CSS scoping & sanitizer",
+    "path_hints": ["render", "css", "sanitize", "content"],
+    "content_hints": ["postcss|scopeSelector|scopeContainer|sanitize.*css|styleTag"],
+    "probes": [
+      "Nested CSS / at-rule escape: `.a { :root:has(&) header { display: none !important } }` or `.a { @media all { body > header { display: none } } }`",
+      "Sibling combinator escape: `body ~ footer`, `body + *`, or `html body .target`",
+      "Unfiltered `<template>` content or `data:image/svg+xml` in declaration URLs"
+    ]
+  },
+  {
+    "id": "html_template_xss",
+    "surface": "User/staff-editable HTML & form output",
+    "path_hints": [".liquid", ".twig", ".blade.php", ".erb", ".hbs", "html", "form"],
+    "content_hints": ["dangerouslySetInnerHTML|v-html|innerHTML|form\\.body|newline_to_br|\\{\\{\\{"],
+    "probes": [
+      "Textarea breakout on validation error: `</textarea><script>alert(1)</script>` in preserved form values",
+      "Plain-text / multiline CMS field containing `<img src=x onerror=alert(1)>` or quotes `\"`",
+      "Empty, null, or malformed URI-encoded hash fragments (`#%%%`) in client route/accordion scripts"
+    ]
+  },
+  {
+    "id": "timezone_and_locale",
+    "surface": "Timezone, currency precision & locale redirects",
+    "path_hints": ["date", "time", "fee", "price", "currency", "redirect"],
+    "content_hints": ["datetime-local|toISOString|Intl\\.NumberFormat|Intl\\.DateTimeFormat|location\\.hash"],
+    "probes": [
+      "Submit `datetime-local` from a non-business timezone (e.g. UTC+0 vs UTC+7) and compare stored UTC timestamp",
+      "0-decimal currency formatting (`minimumFractionDigits` / `maximumFractionDigits`) and expired past-window (`effectiveTo <= now`) flags",
+      "Multi-hop redirect chain preserving `?utm_*` / query params and locale prefixes"
+    ]
+  },
+  {
+    "id": "concurrency_and_transactions",
+    "surface": "DB transactions, lock ordering & race guards",
+    "path_hints": ["service", "booking", "order", "payment", "usage", "webhook"],
+    "content_hints": ["\\.transaction\\(|ON CONFLICT|FOR UPDATE|effective_from|effectiveFrom|idempoten"],
+    "probes": [
+      "Two concurrent transactions updating a shared daily counter row (`ON CONFLICT`) + entity lock in opposite orders (`40P01` deadlock)",
+      "Time-of-check vs commit race: activate a new config at `effective_from = now()` (not backdated) mid-flight and verify retry",
+      "SQL error caught inside `try/catch` inside a Postgres transaction without `SAVEPOINT` (`25P02` aborted state)"
+    ]
+  },
+  {
+    "id": "role_redaction_and_authz",
+    "surface": "Role-based payload redaction & secondary entrypoints",
+    "path_hints": ["serializ", "auth", "policy", "guard", "middleware"],
+    "content_hints": ["viewer|redact|authorize|priceBreakdown|unitPrice|lineAmount"],
+    "probes": [
+      "Restricted viewer response: confirm `unitPrice`/`lineAmount`/subtotals cannot reverse-engineer hidden platform fees",
+      "Secondary entrypoint (quick-add, batch API, lookbook/card) vs primary screen mandatory validation/modal gate",
+      "Cross-role direct endpoint access without policy mapping"
+    ]
+  }
+]

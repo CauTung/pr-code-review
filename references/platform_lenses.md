@@ -47,13 +47,14 @@ Always apply **Section 0** regardless of tech stack (works for any platform — 
 
 ---
 
-## Config-Driven Diff-Risk Rule Packs (`config/local.json -> review`)
+## Config-Driven Diff-Risk Rule Packs (`resources/rule_packs/` & `config/local.json -> review`)
 
-`scripts/diff_risk_audit.py` keeps core rules stack-agnostic and emits non-blocking `WARN` signals from `config/local.json -> review`:
+`scripts/diff_risk_audit.py` auto-loads matching built-in stack rule packs from `resources/rule_packs/*.json` by `Detected Stack` (override via `review.builtin_rule_packs`: `"auto"` | list of pack names | `[]`), and merges user rules from `config/local.json -> review`:
 
+- `builtin_rule_packs`: `"auto"` (default), explicit pack list (`["shopify_liquid", "frontend_web"]`), or `[]` to disable.
 - `generated_artifact_patterns`: glob list for framework dev-artifact outputs that should not be committed (e.g., `["*dev-types.d.ts", "*/.cache/*"]`).
 - `production_origins`: origin URLs (`["https://shop.example.com"]`) flagged when hardcoded in source files instead of using the project's base-URL helper.
-- `risk_rule_packs`: list of `{id, pattern, message, path_glob?, severity?}` objects to plug in per-stack template or escaping checks without modifying core scripts:
+- `risk_rule_packs`: list of `{id, pattern, message, path_glob?, severity?}` objects to plug in extra per-stack checks without modifying core scripts:
   ```json
   {
     "id": "UNESCAPED_TEMPLATE_VAR",

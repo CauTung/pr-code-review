@@ -18,11 +18,13 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import fnmatch
 
 from env_paths import resolve_process_task_root, resolve_review_settings
+
+BUILTIN_RULE_PACKS_DIR = Path(__file__).resolve().parent.parent / "resources" / "rule_packs"
 
 IGNORED_EXTS = (
     ".md", ".json", ".lock", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp",
@@ -308,24 +310,100 @@ def _is_extra_skipped(file_path: str) -> bool:
     return any(seg in IGNORED_DIRS for seg in [p for p in norm.split("/") if p][:-1])
 
 
+def load_builtin_rule_packs(
+    detected_stacks: Optional[List[str]] = None,
+    setting: Any = "auto",
+) -> Dict[str, Any]:
+    """
+    Load stack-matched built-in rule packs from `resources/rule_packs/*.json`.
+    `setting`: "auto" (match `detected_stacks`), list of pack names/stems, or []/"none" to disable.
+    """
+    if setting == [] or (isinstance(setting, str) and setting.strip().lower() in ("none", "off", "false", "")):
+        return {"generated_artifact_patterns": [], "risk_rule_packs": [], "loaded_packs": []}
+    if not BUILTIN_RULE_PACKS_DIR.is_dir():
+        return {"generated_artifact_patterns": [], "risk_rule_packs": [], "loaded_packs": []}
+
+    explicit_names = (
+        {str(x).strip().lower() for x in setting if str(x).strip()}
+        if isinstance(setting, list)
+        else None
+    )
+    stacks_low = {s.strip().lower() for s in (detected_stacks or []) if s and s.strip()}
+
+    gen_pats: List[str] = []
+    rules: List[Dict[str, Any]] = []
+    loaded: List[str] = []
+    for pf in sorted(BUILTIN_RULE_PACKS_DIR.glob("*.json")):
+        try:
+            data = json.loads(pf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        pack_name = str(data.get("name") or pf.stem).strip()
+        if explicit_names is not None:
+            if pack_name.lower() not in explicit_names and pf.stem.lower() not in explicit_names:
+                continue
+        else:
+            matches = {str(m).strip().lower() for m in (data.get("stack_match") or []) if str(m).strip()}
+            if "*" not in matches and not (stacks_low & matches):
+                continue
+        loaded.append(pack_name)
+        for gp in data.get("generated_artifact_patterns") or []:
+            if isinstance(gp, str) and gp not in gen_pats:
+                gen_pats.append(gp)
+        for rule in data.get("rules") or []:
+            if isinstance(rule, dict):
+                rules.append(rule)
+
+    return {
+        "generated_artifact_patterns": gen_pats,
+        "risk_rule_packs": rules,
+        "loaded_packs": loaded,
+    }
+
+
 def scan_extra_rules(
     file_lines: Dict[str, List[Tuple[int, str]]],
     settings: Dict[str, Any] | None = None,
+    detected_stacks: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Generic WARN rules on added lines:
+    - Built-in stack rule packs (`resources/rule_packs/*.json` matched by `detected_stacks`)
     - Generated/dev artifact committed (`generated_artifact_patterns` globs)
     - Placeholder / fake data / TODO markers
     - Hardcoded environment origins (`production_origins`)
-    - Stack rule packs (`risk_rule_packs`: [{id, pattern, message, path_glob?, severity?}])
+    - Custom rule packs (`risk_rule_packs`: [{id, pattern, message, path_glob?, severity?}])
     """
     cfg = settings if settings is not None else resolve_review_settings()
-    gen_pats = [str(p) for p in (cfg.get("generated_artifact_patterns") or [])]
+    builtin_cfg = load_builtin_rule_packs(
+        detected_stacks=detected_stacks,
+        setting=cfg.get("builtin_rule_packs", "auto"),
+    )
+    gen_pats = list(
+        dict.fromkeys(
+            [str(p) for p in builtin_cfg["generated_artifact_patterns"]]
+            + [str(p) for p in (cfg.get("generated_artifact_patterns") or [])]
+        )
+    )
     origins = [str(o).rstrip("/").lower() for o in (cfg.get("production_origins") or []) if str(o).strip()]
-    packs: List[Tuple[str, str, re.Pattern, str, List[str]]] = []
-    for pack in cfg.get("risk_rule_packs") or []:
+
+    merged_pack_dicts: Dict[str, Dict[str, Any]] = {}
+    ordered_pack_dicts: List[Dict[str, Any]] = []
+    for pack in list(builtin_cfg["risk_rule_packs"]) + list(cfg.get("risk_rule_packs") or []):
         if not isinstance(pack, dict) or not pack.get("pattern"):
             continue
+        rid = str(pack.get("id") or "RULE_PACK")
+        if rid in merged_pack_dicts:
+            merged_pack_dicts[rid] = pack
+        else:
+            merged_pack_dicts[rid] = pack
+            ordered_pack_dicts.append(pack)
+    combined_packs = [merged_pack_dicts[str(p.get("id") or "RULE_PACK")] for p in ordered_pack_dicts]
+
+    packs: List[Tuple[str, str, re.Pattern, str, List[str]]] = []
+    for pack in combined_packs:
         try:
             pat = re.compile(str(pack["pattern"]))
         except re.error:
@@ -426,7 +504,12 @@ def _merge_extra(result: Dict[str, Any], extra: List[Dict[str, Any]]) -> Dict[st
     return merged
 
 
-def scan_diff_risks(repo_dir: Path, base_ref: str, head_sha: str) -> Dict[str, Any]:
+def scan_diff_risks(
+    repo_dir: Path,
+    base_ref: str,
+    head_sha: str,
+    detected_stacks: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     """
     Run diff-scoped security, loop, complexity, and reliability scan on `base_ref...head_sha`.
     Prefers `process-task/scripts/security/audit_diff_quality.py` (SSOT) when available,
@@ -435,7 +518,7 @@ def scan_diff_risks(repo_dir: Path, base_ref: str, head_sha: str) -> Dict[str, A
     """
     file_lines = extract_added_hunks(repo_dir, base_ref, head_sha)
     try:
-        extra = scan_extra_rules(file_lines)
+        extra = scan_extra_rules(file_lines, detected_stacks=detected_stacks)
     except Exception:
         extra = []
 

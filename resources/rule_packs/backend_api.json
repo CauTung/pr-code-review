@@ -1,0 +1,22 @@
+{
+  "name": "backend_api",
+  "description": "Generic Backend API transaction-boundary and outbound HTTP timeout warnings",
+  "stack_match": ["Backend API (Node/TypeScript)", "Laravel / PHP", "Python", "Go"],
+  "generated_artifact_patterns": [],
+  "rules": [
+    {
+      "id": "TX_RECORD_USAGE_OR_TELEMETRY",
+      "path_glob": ["*.ts", "*.js", "*.py", "*.php"],
+      "pattern": "\\b(?:recordUsage|recordMetrics|trackUsage|logTelemetry)\\s*\\(\\s*tx\\b",
+      "message": "Shared usage/telemetry write inside DB transaction (`tx`) risks hot-row lock contention/deadlocks and lost counts on rollback.",
+      "severity": "WARN"
+    },
+    {
+      "id": "FETCH_MISSING_ABORT_SIGNAL",
+      "path_glob": ["*.ts", "*.js"],
+      "pattern": "\\bfetch\\s*\\([^)]*\\)(?!.*(?:signal|AbortSignal|timeout))",
+      "message": "Outbound `fetch()` without `signal`/`AbortSignal.timeout` can hang workers on slow upstreams.",
+      "severity": "WARN"
+    }
+  ]
+}

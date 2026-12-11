@@ -53,6 +53,7 @@ python3 scripts/cr.py verify-merge <MR_URL> --expect-sha <SHA>
 - [`LICENSE`](LICENSE) — MIT License
 - [`config/local.example.json`](config/local.example.json) — Template for optional local overrides (`config/local.json`)
 - `references/` — [`platform_lenses.md`](references/platform_lenses.md), [`review_checklist.md`](references/review_checklist.md), [`comment_templates.md`](references/comment_templates.md)
+- `resources/` — [`README.md`](resources/README.md), `rule_packs/*.json`, `templates/*.md`, `data/adversarial_probes.json`
 - `scripts/` — `cr.py`, `findings.py`, `env_paths.py`, `repo_resolver.py`, `context_radar.py`, `diff_risk_audit.py`, `worktree_verify.py`, `gitlab_cdp.py`, `clickup_bridge.py`
 - `tests/` — [`test_cr.py`](tests/test_cr.py) unit & integration suite
 

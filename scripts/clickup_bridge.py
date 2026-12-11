@@ -28,12 +28,12 @@ from env_paths import (
 from findings import (
     check_channel_draft,
     clickup_length_warning,
-    format_verification_block,
     latest_prior_findings,
     load_findings,
     mask_secrets,
     render_clickup_focus_lines,
     render_gitlab_markdown,
+    render_resource_template,
     scaffold_findings_file,
     validate_findings,
 )
@@ -425,23 +425,9 @@ def scaffold_changelog_draft(
         if doc is not None:
             content = render_gitlab_markdown(doc, target_branch=target_branch, round_num=1)
         else:
-            content = (
-                "### Verdict: REQUEST CHANGES\n\n"
-                "## Verification\n"
-                f"- Ran & passed: {checks_summary or 'quality gate, merge check'}\n"
-                "- Ran & failed: none\n"
-                "- Not run: none\n\n"
-                "### 1. Must Fix\n\n"
-                "- **[F1] Issue title — impact** (`path/to/file:line`)\n"
-                "  - Root cause & concrete failure scenario.\n"
-                "  - **Fix**: Specific fix direction.\n\n"
-                "### 2. Should Fix *(omit if none)*\n\n"
-                "- **[F2] Issue title** (`path/to/file:line`)\n"
-                "  - Why needed & fix direction.\n\n"
-                "### 3. Spec Gap / Follow-up *(recommend separate ticket/CR — omit if none)*\n\n"
-                "- Spec delta description.\n\n"
-                "### 4. Nice-to-fix *(non-blocking — omit if none)*\n\n"
-                "- `path/to/file:line`: Optional polish note.\n"
+            content = render_resource_template(
+                "gitlab_review.md",
+                {"checks_summary": checks_summary or "quality gate, merge check"},
             )
     elif kind == "review-status":
         if snapshot["is_mr_dedicate"]:
@@ -470,16 +456,17 @@ def scaffold_changelog_draft(
         extra_block = ""
         if notes_lines:
             extra_block = "\n\nLưu ý cần theo dõi:\n" + "\n".join(f"- {n}" for n in notes_lines)
-        content = (
-            f"{dev_sal['handle']}\n\n"
-            f"Verdict: {v_str}\n"
-            "Workflow status: INTERNAL REVIEWED/MERGED\n\n"
-            "Pull Request:\n"
-            f"- {mr_url}{br_note}\n\n"
-            "Scope:\n"
-            f"{s_bullets}\n\n"
-            "Review focus:\n"
-            f"{f_bullets}{extra_block}\n"
+        content = render_resource_template(
+            "clickup_review_status.md",
+            {
+                "dev_handle": dev_sal["handle"],
+                "verdict": v_str,
+                "mr_url": mr_url,
+                "branch_note": br_note,
+                "scope_bullets": s_bullets,
+                "focus_bullets": f_bullets,
+                "extra_block": extra_block,
+            },
         )
     elif kind == "re-review":
         r_num = max(2, round_num)
@@ -487,18 +474,13 @@ def scaffold_changelog_draft(
         if doc is not None:
             content = render_gitlab_markdown(doc, target_branch=target_branch, round_num=r_num)
         else:
-            content = (
-                f"### Verdict: REQUEST CHANGES (Round {r_num}, `{short_sha or 'HEAD'}`)\n\n"
-                "## Verification\n"
-                f"- Ran & passed: {checks_summary or 'quality gate, merge check'}\n"
-                "- Ran & failed: none\n"
-                "- Not run: none\n\n"
-                "### Prior Findings Status\n"
-                "- [F1] Prior item — `resolved`\n\n"
-                "### Remaining Must Fix\n\n"
-                "- **[F2] Issue title** (`path/to/file:line`)\n"
-                "  - Root cause & failure scenario.\n"
-                "  - **Fix**: Specific fix direction.\n"
+            content = render_resource_template(
+                "gitlab_re_review.md",
+                {
+                    "round_num": str(r_num),
+                    "short_sha": short_sha or "HEAD",
+                    "checks_summary": checks_summary or "quality gate, merge check",
+                },
             )
     elif kind == "approved":
         out_path = c_dir / f"{mr_tag}_approved.md"
@@ -511,16 +493,17 @@ def scaffold_changelog_draft(
             notes_block = ""
             if notes_lines:
                 notes_block = "\n\n**Pre-release / Deployment Notes:**\n" + "\n".join(f"- {n}" for n in notes_lines)
-            content = (
-                f"### Verdict: {v_str}\n"
-                f"Runtime: {rt_str}\n\n"
-                "## Verification\n"
-                f"- Ran & passed: {checks_summary or 'quality gate, merge check'}\n"
-                "- Ran & failed: none\n"
-                "- Not run: none\n\n"
-                f"Verified `{short_sha or 'HEAD'}`:\n"
-                f"{resolved_bullets}\n"
-                f"- Automated checks ({checks_summary or 'quality gate'}) and merge into `{target_branch or 'target'}` PASS.{notes_block}\n"
+            content = render_resource_template(
+                "gitlab_approved.md",
+                {
+                    "verdict": v_str,
+                    "runtime_note": rt_str,
+                    "checks_summary": checks_summary or "quality gate, merge check",
+                    "short_sha": short_sha or "HEAD",
+                    "resolved_bullets": resolved_bullets,
+                    "target_branch": target_branch or "target",
+                    "notes_block": notes_block,
+                },
             )
     elif kind == "merged":
         if snapshot["is_mr_dedicate"]:
@@ -557,17 +540,18 @@ def scaffold_changelog_draft(
         extra_block = ""
         if extra_notes:
             extra_block = "\n\nLưu ý cần theo dõi:\n" + "\n".join(f"- {n}" for n in extra_notes)
-        content = (
-            f"{dev_sal['handle']}\n\n"
-            f"Verdict: {v_str}\n"
-            f"Runtime: {rt_str}\n"
-            "Workflow status: INTERNAL REVIEWED/MERGED\n\n"
-            "Pull Request:\n"
-            f"- {mr_url}{br_note}\n\n"
-            "Scope:\n"
-            f"{s_bullets}\n\n"
-            "Review focus:\n"
-            f"{f_bullets}{extra_block}\n"
+        content = render_resource_template(
+            "clickup_merged.md",
+            {
+                "dev_handle": dev_sal["handle"],
+                "verdict": v_str,
+                "runtime_note": rt_str,
+                "mr_url": mr_url,
+                "branch_note": br_note,
+                "scope_bullets": s_bullets,
+                "focus_bullets": f_bullets,
+                "extra_block": extra_block,
+            },
         )
     elif kind == "pm-et":
         out_path = c_dir / "comment_pm_et.md"
@@ -575,12 +559,15 @@ def scaffold_changelog_draft(
         p_self = pm_sal["self"].capitalize()
         hrs = extra_hours or "1.5h"
         reasons = "\n".join(f"  - {s}" for s in (scope_lines or ["Bổ sung hạng mục theo spec/SOW chưa có trong bản thiết kế ban đầu (không bao gồm thời gian fix bug của dev)."]))
-        content = (
-            f"{pm_sal['name_tag']}\n\n"
-            f"{p_self} cập nhật tình hình review MR{f' #{iid}' if iid else ''}: "
-            f"task này cần bổ sung thêm **{hrs}** cho dev (chỉ tính phần mở rộng/lệch spec, không tính bug dev).\n\n"
-            f"**Lý do cần thêm {hrs}:**\n"
-            f"{reasons}\n"
+        content = render_resource_template(
+            "clickup_pm_et.md",
+            {
+                "pm_tag": pm_sal["name_tag"],
+                "pm_self": p_self,
+                "mr_tag": f" #{iid}" if iid else "",
+                "hours": hrs,
+                "reasons": reasons,
+            },
         )
     else:
         raise ValueError(f"Unsupported draft kind: {kind!r}")

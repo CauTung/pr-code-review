@@ -1,0 +1,29 @@
+{
+  "name": "shopify_liquid",
+  "description": "Generic Shopify OS 2.0 / Liquid escaping and locale-safe URL warnings",
+  "stack_match": ["Shopify OS 2.0"],
+  "generated_artifact_patterns": [],
+  "rules": [
+    {
+      "id": "LIQUID_UNESCAPED_FORM_BODY",
+      "path_glob": ["*.liquid"],
+      "pattern": "\\{\\{\\s*form\\.body\\s*\\}\\}",
+      "message": "`form.body` rendered without `| escape` risks reflected XSS in form validation errors.",
+      "severity": "WARN"
+    },
+    {
+      "id": "LIQUID_HARDCODED_PAGES_PATH",
+      "path_glob": ["*.liquid"],
+      "pattern": "['\"]/pages/[a-z0-9_-]+['\"]",
+      "message": "Hardcoded `/pages/...` path drops locale/market prefixes; prefer `pages[handle].url` or schema settings.",
+      "severity": "WARN"
+    },
+    {
+      "id": "LIQUID_UNESCAPED_METAOBJECT_TEXT",
+      "path_glob": ["*.liquid"],
+      "pattern": "\\{\\{\\s*[a-z_]+\\.[a-z_]+\\.value\\s*\\}\\}(?!.*\\|\\s*(?:escape|newline_to_br|metafield_tag|image_url|asset_url))",
+      "message": "Plain-text metaobject `.value` rendered without `| escape`; verify whether HTML/XSS escaping is needed.",
+      "severity": "WARN"
+    }
+  ]
+}

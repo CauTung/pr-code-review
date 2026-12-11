@@ -41,15 +41,25 @@ from clickup_bridge import (
 )
 from context_radar import scan_context_radar
 from cr import _resolve_fallback_last_reviewed_sha, compute_multi_mr_overlaps
-from diff_risk_audit import detect_scope_drift, parse_file_scope, scan_added_lines, scan_diff_risks, scan_extra_rules
+from diff_risk_audit import (
+    detect_scope_drift,
+    load_builtin_rule_packs,
+    parse_file_scope,
+    scan_added_lines,
+    scan_diff_risks,
+    scan_extra_rules,
+)
 from env_paths import resolve_forbidden_identity_terms, resolve_process_task_root, resolve_review_settings, resolve_workspaces_roots
 from findings import (
+    TEMPLATES_DIR,
     detect_ui_files,
     first_content_line,
+    load_adversarial_probes,
     mask_obj,
     mask_secrets,
     parse_findings,
     recurring_categories,
+    select_adversarial_probes,
     validate_findings,
 )
 from gitlab_cdp import GitLabClient, validate_markdown_draft_file
@@ -1291,6 +1301,130 @@ class TestV23ReviewLifecycleAndGuards(unittest.TestCase):
                 self.assertTrue(len(settings["ui_path_patterns"]) > 5)  # type: ignore[arg-type]
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_builtin_rule_packs_load_by_stack_and_match(self):
+        sh = load_builtin_rule_packs(["Shopify OS 2.0"], "auto")
+        self.assertEqual(sh["loaded_packs"], ["shopify_liquid"])
+        fe = load_builtin_rule_packs(["Next.js / React"], "auto")
+        self.assertEqual(fe["loaded_packs"], ["frontend_web"])
+        ph = load_builtin_rule_packs(["PHP"], "auto")
+        self.assertEqual(ph["loaded_packs"], ["php_cms"])
+        disabled = load_builtin_rule_packs(["Shopify OS 2.0"], [])
+        self.assertEqual(disabled["loaded_packs"], [])
+
+        liquid_hits = scan_extra_rules(
+            {
+                "sections/contact.liquid": [
+                    (10, "<textarea>{{ form.body }}</textarea>"),
+                    (11, "<textarea>{{ form.body | escape }}</textarea>"),
+                ]
+            },
+            settings={"builtin_rule_packs": "auto"},
+            detected_stacks=["Shopify OS 2.0"],
+        )
+        self.assertEqual([h["line"] for h in liquid_hits if h["rule"] == "LIQUID_UNESCAPED_FORM_BODY"], [10])
+
+        next_hits = scan_extra_rules(
+            {
+                "apps/web/next-env.d.ts": [(3, 'import "./.next/dev/types/routes.d.ts";')],
+                "apps/web/ok-next-env.d.ts": [(3, '/// <reference types="next" />')],
+            },
+            settings={"builtin_rule_packs": "auto"},
+            detected_stacks=["Next.js / React"],
+        )
+        self.assertEqual([h["rule"] for h in next_hits], ["NEXT_DEV_ROUTES_IMPORT"])
+
+        php_hits = scan_extra_rules(
+            {
+                "inc/schema.php": [
+                    (12, "echo json_encode($data);"),
+                    (13, "echo wp_json_encode($data, JSON_HEX_TAG);"),
+                ]
+            },
+            settings={"builtin_rule_packs": "auto"},
+            detected_stacks=["PHP"],
+        )
+        self.assertEqual([h["line"] for h in php_hits if h["rule"] == "PHP_JSON_ENCODE_NO_HEX_TAG"], [12])
+
+        be_hits = scan_extra_rules(
+            {
+                "src/service.ts": [
+                    (20, "await recordUsage(tx, delta);"),
+                    (21, "await recordUsage(db, delta);"),
+                ]
+            },
+            settings={"builtin_rule_packs": "auto"},
+            detected_stacks=["Backend API (Node/TypeScript)"],
+        )
+        self.assertEqual([h["line"] for h in be_hits if h["rule"] == "TX_RECORD_USAGE_OR_TELEMETRY"], [20])
+
+    def test_resource_templates_loaded_as_ssot(self):
+        expected = {
+            "findings.md",
+            "gitlab_review.md",
+            "gitlab_re_review.md",
+            "gitlab_approved.md",
+            "clickup_review_status.md",
+            "clickup_merged.md",
+            "clickup_pm_et.md",
+        }
+        self.assertEqual({p.name for p in TEMPLATES_DIR.glob("*.md")}, expected)
+
+        cfg = {
+            "clickup": {
+                "member_salutations": {
+                    "default_call": "em",
+                    "default_self": "anh",
+                    "members": {"1": {"name": "Dev One", "email": "dev1@example.com", "call": "em", "self": "anh"}},
+                }
+            }
+        }
+        tmp = Path(tempfile.mkdtemp(prefix="cr-tpl-"))
+        try:
+            t_dir = tmp / "tasks" / "86eq7k2m9"
+            (t_dir / "evidence" / "changelog").mkdir(parents=True)
+            (t_dir / "raw_data_clickup.json").write_text(
+                '{"status": "internal code review/merge", "assignee": "Dev One (dev1)"}',
+                encoding="utf-8",
+            )
+            with patch("clickup_bridge.find_task_dir", return_value=t_dir), patch(
+                "clickup_bridge.load_task_sync_config", return_value=cfg
+            ):
+                for kind in ("findings", "review", "review-status", "re-review", "approved", "merged", "pm-et"):
+                    out = scaffold_changelog_draft(
+                        "86eq7k2m9",
+                        kind=kind,
+                        iid=42,
+                        round_num=2,
+                        mr_url="https://gitlab.example.com/org/repo/-/merge_requests/42",
+                        source_branch="feat/a",
+                        target_branch="main",
+                        short_sha="abc1234",
+                        checks_summary="lint, test",
+                        pm_query="PM",
+                        extra_hours="1.5h FE",
+                        overwrite=True,
+                    )
+                    txt = out.read_text(encoding="utf-8")
+                    self.assertTrue(len(txt.strip()) > 20, f"Empty template output for {kind}")
+                    self.assertNotRegex(txt, r"\{[a-z_]+\}", f"Unreplaced token in {kind}: {txt}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_adversarial_probes_catalog_and_selection(self):
+        probes = load_adversarial_probes()
+        self.assertGreaterEqual(len(probes), 5)
+
+        matched = select_adversarial_probes(
+            ["packages/content/src/render.ts", "apps/api/src/bookings/service.ts"],
+            added_lines_blob="const out = postcss([scopeSelector]).process(css);\nawait db.transaction(async (tx) => {});",
+        )
+        ids = {m["id"] for m in matched}
+        self.assertIn("css_containment", ids)
+        self.assertIn("concurrency_and_transactions", ids)
+
+        plain = select_adversarial_probes(["src/copy.ts"], added_lines_blob="export const label = 'Hello';")
+        self.assertEqual(plain, [])
 
 
 if __name__ == "__main__":

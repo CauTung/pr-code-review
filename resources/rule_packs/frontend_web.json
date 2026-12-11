@@ -1,0 +1,29 @@
+{
+  "name": "frontend_web",
+  "description": "Generic Frontend / Next.js / CSS / browser-timezone warnings",
+  "stack_match": ["Next.js / React", "Vue / Nuxt", "React", "Node / TypeScript"],
+  "generated_artifact_patterns": [],
+  "rules": [
+    {
+      "id": "NEXT_DEV_ROUTES_IMPORT",
+      "path_glob": ["*next-env.d.ts"],
+      "pattern": "\\.next/dev/types/",
+      "message": "Accidental `next dev` type import in `next-env.d.ts`; revert to target branch content so CI typecheck does not break.",
+      "severity": "WARN"
+    },
+    {
+      "id": "FOCUS_VISIBLE_OUTLINE_NONE",
+      "path_glob": ["*.css", "*.scss"],
+      "pattern": ":focus-visible\\s*\\{[^}]*outline\\s*:\\s*none",
+      "message": "`:focus-visible` removes `outline: none`; verify an accessible replacement focus indicator (e.g. `box-shadow`) is provided.",
+      "severity": "WARN"
+    },
+    {
+      "id": "RAW_LOCAL_DATETIME_ISO",
+      "path_glob": ["*.ts", "*.tsx", "*.js", "*.jsx"],
+      "pattern": "new Date\\(\\s*[a-zA-Z0-9_.]*(?:effectiveFrom|effectiveTo|startDate|endDate|dateInput)\\s*\\)\\.toISOString\\(\\)",
+      "message": "Date input parsed via browser local timezone before `.toISOString()`; use the app's canonical business timezone.",
+      "severity": "WARN"
+    }
+  ]
+}

@@ -34,9 +34,14 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import fnmatch
+import json
 from pathlib import Path
 import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+RESOURCES_DIR = Path(__file__).resolve().parent.parent / "resources"
+TEMPLATES_DIR = RESOURCES_DIR / "templates"
+ADVERSARIAL_PROBES_FILE = RESOURCES_DIR / "data" / "adversarial_probes.json"
 
 SEVERITIES = ("Must Fix", "Should Fix", "Nice-to-fix", "Spec Gap")
 TAGS = ("dev-bug", "spec-gap", "guardrail-gap")
@@ -612,6 +617,66 @@ def recurring_categories(
     return {c: sorted(m) for c, m in sorted(cat_to_mrs.items()) if len(m) >= threshold}
 
 
+def render_resource_template(template_name: str, values: Dict[str, str]) -> str:
+    """Load a Markdown template from `resources/templates/` and substitute `{key}` tokens safely."""
+    tpl_path = TEMPLATES_DIR / template_name
+    if not tpl_path.is_file():
+        raise FileNotFoundError(f"Resource template not found: {tpl_path}")
+    text = tpl_path.read_text(encoding="utf-8")
+    for k, v in values.items():
+        text = text.replace(f"{{{k}}}", str(v))
+    return text
+
+
+def load_adversarial_probes() -> List[Dict[str, Any]]:
+    """Load curated adversarial probe vectors from `resources/data/adversarial_probes.json`."""
+    if not ADVERSARIAL_PROBES_FILE.is_file():
+        return []
+    try:
+        data = json.loads(ADVERSARIAL_PROBES_FILE.read_text(encoding="utf-8"))
+        return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def select_adversarial_probes(
+    changed_paths: Iterable[str],
+    added_lines_blob: str = "",
+    limit: int = 4,
+) -> List[Dict[str, Any]]:
+    """Return adversarial probe checklists relevant to changed risk surfaces."""
+    paths = [p.replace("\\", "/").lower() for p in changed_paths if p]
+    blob = added_lines_blob or ""
+    selected: List[Dict[str, Any]] = []
+    for item in load_adversarial_probes():
+        c_hints = item.get("content_hints") or []
+        p_hints = [str(h).lower() for h in (item.get("path_hints") or []) if h]
+        matched = False
+        if c_hints:
+            for pat in c_hints:
+                if not pat:
+                    continue
+                try:
+                    if re.search(str(pat), blob, re.IGNORECASE):
+                        matched = True
+                        break
+                except re.error:
+                    continue
+        elif p_hints:
+            matched = any(h in p for p in paths for h in p_hints)
+        if matched:
+            selected.append(
+                {
+                    "id": str(item.get("id") or ""),
+                    "surface": str(item.get("surface") or ""),
+                    "probes": [str(x) for x in (item.get("probes") or [])],
+                }
+            )
+            if len(selected) >= limit:
+                break
+    return selected
+
+
 def scaffold_findings_file(
     changelog_dir: Path,
     iid: int,
@@ -632,23 +697,14 @@ def scaffold_findings_file(
             if _gate_key(g) not in {_gate_key(x) for x in block["passed"] + block["failed"] + block["not_run"]}:
                 block["not_run"].append(g)
     runtime = "NOT VERIFIED (list checks handed to QA/dev)" if (receipt or {}).get("ui_affecting") else "N/A"
-    parts = [
-        f"# Findings — MR !{iid} Round {round_num}",
-        "Verdict: REQUEST CHANGES",
-        f"SHA: {short_sha}",
-        f"Language: {language or 'vi'}",
-        f"Runtime: {runtime}",
-        "",
-        format_verification_block(block),
-        "",
-    ]
+    body_lines: List[str] = []
     carried = 0
     for pf in (prev_doc or {}).get("findings") or []:
         if pf["status"] in ("resolved", "waived", "deferred"):
             continue
         carried += 1
         cat = f" [{pf['category']}]" if pf.get("category") else ""
-        parts += [
+        body_lines += [
             f"## {pf['id']} [{pf['severity']}] [{pf['tag']}]{cat} {pf['title']}",
             f"- Location: {pf.get('location') or '`path:line`'}",
             f"- Scenario: {pf.get('scenario') or 'TBD'}",
@@ -657,7 +713,7 @@ def scaffold_findings_file(
             "",
         ]
     if not carried:
-        parts += [
+        body_lines += [
             "## F1 [Must Fix] [dev-bug] [other] Title — impact",
             "- Location: `path/to/file:line`",
             "- Scenario: concrete failure scenario",
@@ -665,6 +721,18 @@ def scaffold_findings_file(
             "- Status: open",
             "",
         ]
+    content = render_resource_template(
+        "findings.md",
+        {
+            "iid": str(iid),
+            "round_num": str(round_num),
+            "short_sha": short_sha,
+            "language": language or "vi",
+            "runtime": runtime,
+            "verification_block": format_verification_block(block),
+            "findings_body": "\n".join(body_lines).rstrip(),
+        },
+    )
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text("\n".join(parts), encoding="utf-8")
+    out.write_text(content.rstrip() + "\n", encoding="utf-8")
     return out
