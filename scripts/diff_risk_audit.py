@@ -38,6 +38,8 @@ LOOP_IO_CALL_RE = re.compile(
     r"(?:\bawait\s+(?:fetch|axios|prisma\.|db\.|pool\.query|client\.query)|\brequests\.(?:get|post|put|patch|delete)|\.execute\(|->query\()"
 )
 HANDLER_PATH_RE = re.compile(r"(?:route|controller|handler|api|server|pages/api|app/api)", re.IGNORECASE)
+ORM_TAGGED_SQL_RE = re.compile(r"\b(?:sql|Prisma\.sql|SQL)\s*`")
+RAW_SQL_ESCAPE_RE = re.compile(r"\bsql\.raw\s*\(")
 
 LINE_RULES: List[Tuple[str, str, re.Pattern, str]] = [
     (
@@ -209,6 +211,8 @@ def scan_added_lines(file_lines: Dict[str, List[Tuple[int, str]]]) -> Dict[str, 
                 if rule_id == "SYNC_IO_IN_HANDLER" and not HANDLER_PATH_RE.search(file_path):
                     continue
                 if pat.search(stripped):
+                    if rule_id == "SQL_INTERPOLATION" and ORM_TAGGED_SQL_RE.search(stripped) and not RAW_SQL_ESCAPE_RE.search(stripped):
+                        continue
                     findings.append({
                         "rule": rule_id,
                         "severity": sev,

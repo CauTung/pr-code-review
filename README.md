@@ -6,6 +6,7 @@ Portable, stack-agnostic Senior Tech Lead PR/MR code review & merge skill powere
 
 - **Python `>= 3.10`** (standard library only; no third-party `pip` dependencies)
 - **Chrome / Chromium** *(optional, for headless raw CDP GitLab automation when no API token is configured)*
+- Auto-resolves `.nvmrc` / `.node-version` / `engines.node` and `pnpm-workspace.yaml` / `workspaces` monorepo dependencies in isolated detached worktrees.
 
 ## Install on Any Machine
 

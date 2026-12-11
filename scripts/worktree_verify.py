@@ -43,6 +43,169 @@ BLACKLIST_EXACT_OR_GLOB = re.compile(
     re.IGNORECASE,
 )
 
+GENERATED_LOCK_FILES = {
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "composer.lock",
+    "poetry.lock",
+    "cargo.lock",
+}
+
+GENERATED_PATH_RE = re.compile(
+    r"(?:^|/)migrations/meta/[^/]*_snapshot\.json$|_snapshot\.json$|\.snap$|\.min\.(?:js|css)$|\.map$",
+    re.IGNORECASE,
+)
+
+ARCHIVE_MEDIA_EXTS = (".zip", ".tar", ".tar.gz", ".tgz", ".rar", ".7z", ".mov", ".mp4")
+INTERNAL_DOC_PATH_RE = re.compile(
+    r"(?:^|/)(?:docs/estimates|estimates|docs/verification/evidence)/",
+    re.IGNORECASE,
+)
+INTERNAL_DOC_LEAK_RE = re.compile(
+    r"(?:vibe\s*coding|ai\s*estimate|không\s*dùng\s*ai)",
+    re.IGNORECASE,
+)
+PRETTIER_EXTS = (
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".json", ".css", ".scss", ".md", ".yml", ".yaml",
+)
+
+DIFF_EXCLUDE_PATHSPECS = [
+    ":(exclude)pnpm-lock.yaml",
+    ":(exclude)package-lock.json",
+    ":(exclude)yarn.lock",
+    ":(exclude)*_snapshot.json",
+    ":(exclude)*.snap",
+    ":(exclude)*.min.js",
+    ":(exclude)*.min.css",
+    ":(exclude)*.map",
+]
+
+
+def is_generated_path(path_str: str) -> bool:
+    """Return True for lockfiles, migration snapshots, test snapshots, and minified assets."""
+    norm = (path_str or "").replace("\\", "/").strip()
+    if not norm:
+        return False
+    base = norm.rsplit("/", 1)[-1].lower()
+    if base in GENERATED_LOCK_FILES:
+        return True
+    return bool(GENERATED_PATH_RE.search(norm))
+
+
+def _parse_semver_tuple(raw: str) -> Tuple[int, int, int]:
+    nums = re.findall(r"\d+", raw or "")
+    vals = [int(n) for n in nums[:3]]
+    while len(vals) < 3:
+        vals.append(0)
+    return (vals[0], vals[1], vals[2])
+
+
+def resolve_node_bin_dir(worktree_dir: Path) -> Optional[Path]:
+    """
+    Resolve a matching Node binary directory from `.nvmrc`, `.node-version`, or `package.json#engines.node`
+    using standard version-manager roots (nvm, fnm, volta, asdf) without hardcoded user paths.
+    """
+    raw_spec = ""
+    for fname in (".nvmrc", ".node-version"):
+        fp = worktree_dir / fname
+        if fp.is_file():
+            try:
+                raw_spec = fp.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[0].strip()
+                if raw_spec:
+                    break
+            except Exception:
+                pass
+
+    if not raw_spec:
+        pkg_file = worktree_dir / "package.json"
+        if pkg_file.is_file():
+            try:
+                pkg = json.loads(pkg_file.read_text(encoding="utf-8"))
+                raw_spec = str(((pkg.get("engines") or {}).get("node") or "")).strip()
+            except Exception:
+                raw_spec = ""
+
+    if not raw_spec:
+        return None
+
+    m = re.search(r"([><=^~]*)\s*v?(\d+(?:\.\d+){0,2})", raw_spec)
+    if not m:
+        return None
+    op = m.group(1) or ""
+    req_token = m.group(2)
+    req_parts = [int(p) for p in req_token.split(".")]
+    req_major = req_parts[0]
+    req_tuple = _parse_semver_tuple(req_token)
+
+    home = Path.home()
+    nvm_dir = Path(os.environ.get("NVM_DIR") or (home / ".nvm")).expanduser()
+    fnm_dirs = [
+        Path(os.environ["FNM_DIR"]).expanduser() if os.environ.get("FNM_DIR") else None,
+        home / ".fnm",
+        home / ".local" / "share" / "fnm",
+    ]
+    volta_dir = home / ".volta" / "tools" / "image" / "node"
+    asdf_dir = home / ".asdf" / "installs" / "nodejs"
+
+    node_exe = "node.exe" if sys.platform.startswith("win") else "node"
+    candidates: List[Tuple[Tuple[int, int, int], Path]] = []
+
+    def _collect_install(install_dir: Path, ver_label: str) -> None:
+        bin_dir = install_dir if sys.platform.startswith("win") else (install_dir / "bin")
+        if not (bin_dir / node_exe).is_file():
+            if (install_dir / "bin" / node_exe).is_file():
+                bin_dir = install_dir / "bin"
+            else:
+                return
+        ver_clean = ver_label.lstrip("vV")
+        ver_tuple = _parse_semver_tuple(ver_clean)
+        if ">=" in op:
+            if ver_tuple < req_tuple:
+                return
+        elif "^" in op:
+            if ver_tuple[0] != req_major or ver_tuple < req_tuple:
+                return
+        elif "~" in op:
+            req_minor = req_parts[1] if len(req_parts) > 1 else 0
+            if ver_tuple[0] != req_major or (len(req_parts) > 1 and ver_tuple[1] != req_minor) or ver_tuple < req_tuple:
+                return
+        else:
+            if ver_tuple[0] != req_major:
+                return
+            if len(req_parts) == 2 and ver_tuple[1] != req_parts[1]:
+                return
+            if len(req_parts) >= 3 and ver_tuple != req_tuple:
+                return
+        candidates.append((ver_tuple, bin_dir.resolve()))
+
+    nvm_versions = nvm_dir / "versions" / "node"
+    if nvm_versions.is_dir():
+        for entry in nvm_versions.iterdir():
+            if entry.is_dir():
+                _collect_install(entry, entry.name)
+
+    for fd in fnm_dirs:
+        if fd and (fd / "node-versions").is_dir():
+            for entry in (fd / "node-versions").iterdir():
+                inst = entry / "installation"
+                if inst.is_dir():
+                    _collect_install(inst, entry.name)
+
+    for root_dir in (volta_dir, asdf_dir):
+        if root_dir.is_dir():
+            for entry in root_dir.iterdir():
+                if entry.is_dir():
+                    _collect_install(entry, entry.name)
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
 IDENTITY_ALLOWED_FILES_RE = re.compile(
     r"(?:^|/)(?:commitlint\.config\.[a-z]+|AGENTS\.md|CLAUDE\.md|README\.md|\.github/.*|\.gitlab-ci\.yml|package\.json|composer\.json)$",
     re.IGNORECASE,
@@ -259,16 +422,28 @@ def extract_token_budgeted_diff(
         res = run_cmd(cmd, cwd=repo_dir, timeout=20)
         return res.stdout.strip()
 
+    skipped_generated: List[str] = []
     cmd = ["git", "diff", "-U3", range_expr]
     if files:
         cmd.append("--")
         cmd.extend(files)
+    else:
+        names_res = run_cmd(["git", "diff", "--name-only", range_expr], cwd=repo_dir, timeout=20)
+        skipped_generated = [
+            p.strip() for p in names_res.stdout.splitlines() if p.strip() and is_generated_path(p.strip())
+        ]
+        cmd.append("--")
+        cmd.append(".")
+        cmd.extend(DIFF_EXCLUDE_PATHSPECS)
     res = run_cmd(cmd, cwd=repo_dir, timeout=25)
     lines = res.stdout.splitlines()
+    footer = ""
+    if skipped_generated:
+        footer = f"\n\n... [excluded {len(skipped_generated)} generated/lock file(s); pass --files <path> to inspect]"
     if len(lines) <= max_lines:
-        return "\n".join(lines)
+        return "\n".join(lines) + footer
     omitted = len(lines) - max_lines
-    return "\n".join(lines[:max_lines]) + f"\n\n... [truncated {omitted} lines; pass --files <path> or increase --max-lines]"
+    return "\n".join(lines[:max_lines]) + f"\n\n... [truncated {omitted} lines; pass --files <path> or increase --max-lines]" + footer
 
 
 def _build_identity_leak_regex() -> Optional[re.Pattern]:
@@ -282,20 +457,32 @@ def _build_identity_leak_regex() -> Optional[re.Pattern]:
 
 
 def scan_hygiene_and_secrets(repo_dir: Path, base_ref: str, head_sha: str, files: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Audit changed files for blacklisted internal paths, secrets, and configured identity leaks."""
+    """Audit changed files for blacklisted internal paths, secrets, identity leaks, and non-blocking hygiene warnings."""
     blacklist_hits: List[str] = []
+    warnings: List[str] = []
     for f in files:
         if f.get("status", "").startswith("D"):
             continue
         p = f["path"]
-        if any(p.startswith(pref) for pref in BLACKLIST_PREFIXES) or BLACKLIST_EXACT_OR_GLOB.search(p):
-            if not p.endswith((".env.example", ".env.sample", ".env.template")):
+        norm_p = p.replace("\\", "/")
+        if any(norm_p.startswith(pref) for pref in BLACKLIST_PREFIXES) or BLACKLIST_EXACT_OR_GLOB.search(norm_p):
+            if not norm_p.endswith((".env.example", ".env.sample", ".env.template")):
                 blacklist_hits.append(p)
+        if norm_p.lower().endswith(ARCHIVE_MEDIA_EXTS):
+            warnings.append(f"Large/archive binary file in PR: `{p}` (verify scope)")
+        elif not is_generated_path(norm_p):
+            sz_res = run_cmd(["git", "cat-file", "-s", f"{head_sha}:{p}"], cwd=repo_dir, timeout=5)
+            if sz_res.returncode == 0 and sz_res.stdout.strip().isdigit():
+                if int(sz_res.stdout.strip()) > 512 * 1024:
+                    warnings.append(f"Large non-generated file >512KB: `{p}` ({int(sz_res.stdout.strip()) // 1024}KB)")
+        if INTERNAL_DOC_PATH_RE.search(norm_p):
+            warnings.append(f"Internal/estimation doc path modified: `{p}` (verify intentional)")
 
     identity_re = _build_identity_leak_regex()
     diff_res = run_cmd(["git", "diff", "-U0", f"{base_ref}...{head_sha}"], cwd=repo_dir, timeout=30)
     secret_hits: List[str] = []
     identity_hits: List[str] = []
+    doc_leak_hits: List[str] = []
 
     current_file = ""
     current_line = 0
@@ -316,8 +503,13 @@ def scan_hygiene_and_secrets(repo_dir: Path, base_ref: str, head_sha: str, files
                 secret_hits.append(f"{current_file}:{current_line}")
             if identity_re and not IDENTITY_ALLOWED_FILES_RE.search(current_file) and identity_re.search(body):
                 identity_hits.append(f"{current_file}:{current_line}")
+            if current_file.lower().endswith((".md", ".txt")) and INTERNAL_DOC_LEAK_RE.search(body):
+                doc_leak_hits.append(f"{current_file}:{current_line}")
         elif not raw_line.startswith("-"):
             current_line += 1
+
+    if doc_leak_hits:
+        warnings.append(f"Internal estimation/AI wording in doc lines: {', '.join(doc_leak_hits[:5])}")
 
     passed = not (blacklist_hits or secret_hits or identity_hits)
     return {
@@ -325,6 +517,7 @@ def scan_hygiene_and_secrets(repo_dir: Path, base_ref: str, head_sha: str, files
         "blacklist_violations": blacklist_hits,
         "secret_leaks": secret_hits[:20],
         "identity_leaks": identity_hits[:20],
+        "warnings": warnings[:20],
     }
 
 
@@ -353,6 +546,30 @@ def _format_pm_run_cmd(pm: str, script_key: str, base_ref_for_guards: Optional[s
             return f"BASE_REF={q_base} npm run {script_key} -- {q_base}"
         return f"BASE_REF={q_base} {pm} run {script_key} {q_base}"
     return f"{pm} run {script_key}"
+
+
+def _scoped_format_check_cmd(
+    pm: str,
+    script_key: str,
+    script_body: str,
+    worktree_dir: Path,
+    changed_files: List[str],
+    base_ref_for_guards: Optional[str],
+) -> Optional[str]:
+    if script_key == "format:check" and "prettier" in (script_body or "").lower() and changed_files:
+        targets = [
+            f
+            for f in changed_files
+            if not is_generated_path(f)
+            and f.lower().endswith(PRETTIER_EXTS)
+            and (worktree_dir / f).is_file()
+        ][:120]
+        if not targets:
+            return None
+        quoted = " ".join(_sh_quote(t) for t in targets)
+        runner = "npx" if pm == "npm" else f"{pm} exec"
+        return f"{runner} prettier --check {quoted}"
+    return _format_pm_run_cmd(pm, script_key, base_ref_for_guards)
 
 
 def discover_quality_commands(
@@ -395,13 +612,21 @@ def discover_quality_commands(
             if sub_keys:
                 for sk in sub_keys:
                     if sk in scripts:
-                        cmds.append((f"package:{sk}", _format_pm_run_cmd(pm, sk, base_ref_for_guards)))
+                        cmd_str = _scoped_format_check_cmd(
+                            pm, sk, scripts[sk], worktree_dir, changed_files, base_ref_for_guards
+                        )
+                        if cmd_str:
+                            cmds.append((f"package:{sk}", cmd_str))
             elif composite_key:
                 cmds.append((f"package:{composite_key}", _format_pm_run_cmd(pm, composite_key, base_ref_for_guards)))
             else:
                 for key in ("lint", "lint:js", "lint:css", "typecheck", "type-check", "format:check", "theme:check"):
                     if key in scripts:
-                        cmds.append((f"package:{key}", _format_pm_run_cmd(pm, key, base_ref_for_guards)))
+                        cmd_str = _scoped_format_check_cmd(
+                            pm, key, scripts[key], worktree_dir, changed_files, base_ref_for_guards
+                        )
+                        if cmd_str:
+                            cmds.append((f"package:{key}", cmd_str))
                 for key in sorted(scripts.keys()):
                     if key.endswith(":guard"):
                         cmds.append((f"package:{key}", _format_pm_run_cmd(pm, key, base_ref_for_guards)))
@@ -459,7 +684,7 @@ def _exec_single_gate(
     c_start = time.time()
     bash_bin = shutil.which("bash")
     if bash_bin:
-        run_args: Any = [bash_bin, "-lc", shell_cmd]
+        run_args: Any = [bash_bin, "-c", shell_cmd]
         use_shell = False
     elif sys.platform.startswith("win"):
         run_args = shell_cmd
@@ -481,7 +706,7 @@ def _exec_single_gate(
     legacy_only_warning = False
 
     # Brownfield attribution: if a full-repo file linter fails exclusively on untouched legacy files, downgrade to warning
-    if not passed and changed_paths and any(k in label for k in ("theme:check", "phpcs", "phpstan")):
+    if not passed and changed_paths and any(k in label for k in ("theme:check", "phpcs", "phpstan", "format:check")):
         mentioned_files = _REPORTED_FILE_EXT_RE.findall(combined)
         if mentioned_files:
             touches_mr = any(
@@ -507,6 +732,70 @@ def _exec_single_gate(
         "duration_sec": round(time.time() - c_start, 2),
         "output_tail": tail,
     }
+
+
+def _is_workspace_monorepo(worktree_dir: Path) -> bool:
+    if (worktree_dir / "pnpm-workspace.yaml").is_file():
+        return True
+    pkg_file = worktree_dir / "package.json"
+    if pkg_file.is_file():
+        try:
+            pkg = json.loads(pkg_file.read_text(encoding="utf-8"))
+            if pkg.get("workspaces"):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _symlink_workspace_node_modules(repo_dir: Path, wt_dir: Path) -> None:
+    src_root_nm = repo_dir / "node_modules"
+    dst_root_nm = wt_dir / "node_modules"
+    if src_root_nm.is_dir() and not dst_root_nm.exists():
+        try:
+            dst_root_nm.symlink_to(src_root_nm)
+        except Exception:
+            pass
+    if not _is_workspace_monorepo(wt_dir):
+        return
+    for pattern in ("*/node_modules", "*/*/node_modules"):
+        for src_nm in repo_dir.glob(pattern):
+            rel = src_nm.relative_to(repo_dir)
+            if "node_modules" in rel.parts[:-1]:
+                continue
+            pkg_parent = wt_dir / rel.parent
+            dst_nm = wt_dir / rel
+            if src_nm.is_dir() and pkg_parent.is_dir() and not dst_nm.exists():
+                try:
+                    dst_nm.symlink_to(src_nm)
+                except Exception:
+                    pass
+
+
+def _prepare_worktree_deps(repo_dir: Path, wt_dir: Path, changed_files: List[str], env: dict) -> None:
+    for dep_name in ("vendor", ".venv"):
+        src_dep = repo_dir / dep_name
+        dst_dep = wt_dir / dep_name
+        if src_dep.is_dir() and not dst_dep.exists():
+            try:
+                dst_dep.symlink_to(src_dep)
+            except Exception:
+                pass
+
+    uses_pnpm = (wt_dir / "pnpm-workspace.yaml").is_file() or (wt_dir / "pnpm-lock.yaml").is_file()
+    pnpm_bin = shutil.which("pnpm", path=env.get("PATH"))
+    if uses_pnpm and pnpm_bin:
+        for flag in ("--prefer-offline", "--offline"):
+            res = run_cmd(
+                [pnpm_bin, "install", "--frozen-lockfile", flag],
+                cwd=wt_dir,
+                timeout=120,
+                env=env,
+            )
+            if res.returncode == 0:
+                return
+
+    _symlink_workspace_node_modules(repo_dir, wt_dir)
 
 
 def run_worktree_verification(
@@ -542,6 +831,7 @@ def run_worktree_verification(
 
     quality_results: List[Dict[str, Any]] = []
     diff_risk_result: Optional[Dict[str, Any]] = None
+    node_bin_dir: Optional[Path] = None
 
     try:
         add_res = run_cmd(
@@ -552,14 +842,13 @@ def run_worktree_verification(
         if add_res.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {add_res.stderr.strip()}")
 
-        for dep_name in ("node_modules", "vendor", ".venv"):
-            src_dep = repo_dir / dep_name
-            dst_dep = wt_dir / dep_name
-            if src_dep.is_dir() and not dst_dep.exists():
-                try:
-                    dst_dep.symlink_to(src_dep)
-                except Exception:
-                    pass
+        env = os.environ.copy()
+        env.setdefault("CI", "1")
+        node_bin_dir = resolve_node_bin_dir(wt_dir)
+        if node_bin_dir:
+            env["PATH"] = f"{node_bin_dir}{os.pathsep}{env.get('PATH', '')}"
+
+        _prepare_worktree_deps(repo_dir, wt_dir, changed_paths, env)
 
         cmds = discover_quality_commands(
             wt_dir,
@@ -569,8 +858,6 @@ def run_worktree_verification(
             base_ref_for_guards=base_ref,
         )
 
-        env = os.environ.copy()
-        env.setdefault("CI", "1")
         clean_target = base_ref[len("origin/"):] if base_ref.startswith("origin/") else base_ref
         env["BASE_REF"] = base_ref
         env["GIT_BASE_REF"] = base_ref
@@ -605,6 +892,7 @@ def run_worktree_verification(
         "head_sha": head_sha,
         "short_sha": head_sha[:7],
         "duration_sec": round(time.time() - t0, 2),
+        "node_bin_dir": str(node_bin_dir) if node_bin_dir else None,
         "mergeability": merge_info,
         "diff": diff_info,
         "hygiene": hygiene_info,

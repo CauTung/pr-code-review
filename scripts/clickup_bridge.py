@@ -125,13 +125,49 @@ def sync_clickup_task(task_id: str, update_only: bool = True) -> Dict[str, Any]:
     }
 
 
+def _match_member_in_config(
+    query: str,
+    members: Dict[str, dict],
+    default_call: str,
+    default_self: str,
+) -> Optional[Dict[str, str]]:
+    q = (query or "").strip().lstrip("@")
+    if not q:
+        return None
+    q_low = q.lower()
+    paren_m = re.search(r"\(([^)]+)\)", q)
+    paren_token = paren_m.group(1).strip().lstrip("@").lower() if paren_m else ""
+    base_name = re.sub(r"\s*\([^)]*\)", "", q).strip().lower()
+
+    for _, m in members.items():
+        name = (m.get("name") or "").strip()
+        email = (m.get("email") or "").strip()
+        email_prefix = email.split("@")[0].lower() if "@" in email else ""
+        name_low = name.lower()
+        if (
+            (name_low and (q_low == name_low or (base_name and base_name == name_low) or q_low in name_low or (base_name and base_name in name_low)))
+            or (email_prefix and (q_low == email_prefix or paren_token == email_prefix or base_name == email_prefix))
+        ):
+            handle = f"@{email_prefix}" if email_prefix else f"@{name}"
+            return {
+                "name": name,
+                "handle": handle,
+                "name_tag": f"@{name}" if name else handle,
+                "call": m.get("call") or default_call,
+                "self": m.get("self") or default_self,
+            }
+    return None
+
+
 def resolve_member_salutation(
     person_query: str,
     config: Optional[dict] = None,
+    preferred_author: str = "",
 ) -> Dict[str, str]:
     """
     Resolve ClickUp `@mention` handle and Vietnamese pronouns (`call` / `self`)
     from `task-sync-tool/config.json -> clickup.member_salutations`.
+    Prioritizes `preferred_author` (e.g. MR author) and handles comma-separated multi-assignees cleanly.
     """
     cfg = config if config is not None else load_task_sync_config()
     sal_cfg = ((cfg.get("clickup") or {}).get("member_salutations") or {})
@@ -139,34 +175,37 @@ def resolve_member_salutation(
     default_self = sal_cfg.get("default_self") or "anh"
     members: Dict[str, dict] = sal_cfg.get("members") or {}
 
-    q = (person_query or "").strip().lstrip("@")
-    q_low = q.lower()
+    pref = (preferred_author or "").strip().lstrip("@")
+    candidates = [part.strip() for part in re.split(r"[,;]+", person_query or "") if part.strip()]
+    if pref:
+        matched_pref = _match_member_in_config(pref, members, default_call, default_self)
+        if matched_pref:
+            return matched_pref
+        pref_low = pref.lower()
+        for cand in candidates:
+            if pref_low in cand.lower():
+                matched_cand = _match_member_in_config(cand, members, default_call, default_self)
+                if matched_cand:
+                    return matched_cand
+    else:
+        for cand in candidates:
+            matched = _match_member_in_config(cand, members, default_call, default_self)
+            if matched:
+                return matched
 
-    if q_low:
-        for _, m in members.items():
-            name = (m.get("name") or "").strip()
-            email = (m.get("email") or "").strip()
-            email_prefix = email.split("@")[0].lower() if "@" in email else ""
-            if (
-                q_low == name.lower()
-                or q_low == email_prefix
-                or (name and q_low in name.lower())
-                or (email_prefix and q_low == email_prefix)
-            ):
-                handle = f"@{email_prefix}" if email_prefix else f"@{name}"
-                return {
-                    "name": name,
-                    "handle": handle,
-                    "name_tag": f"@{name}" if name else handle,
-                    "call": m.get("call") or default_call,
-                    "self": m.get("self") or default_self,
-                }
+    fallback_token = pref or (candidates[0].lstrip("@") if candidates else "")
+    paren_fb = re.search(r"\(([^)]+)\)", fallback_token)
+    if paren_fb:
+        fallback_handle = f"@{paren_fb.group(1).strip().lstrip('@')}"
+    elif fallback_token:
+        fallback_handle = f"@{fallback_token}"
+    else:
+        fallback_handle = "@dev"
 
-    fallback_handle = f"@{q}" if q else "@dev"
     return {
-        "name": q,
+        "name": fallback_token,
         "handle": fallback_handle,
-        "name_tag": fallback_handle,
+        "name_tag": f"@{fallback_token}" if fallback_token else fallback_handle,
         "call": default_call,
         "self": default_self,
     }
@@ -204,6 +243,7 @@ def inspect_clickup_task(
     task_id: str,
     repo_dir: Optional[Path] = None,
     do_sync: bool = True,
+    preferred_author: str = "",
 ) -> Dict[str, Any]:
     """Return complete ClickUp governance snapshot for a task."""
     cfg = load_task_sync_config()
@@ -258,7 +298,7 @@ def inspect_clickup_task(
         "closed",
     }
 
-    dev_sal = resolve_member_salutation(assignee, config=cfg)
+    dev_sal = resolve_member_salutation(assignee, config=cfg, preferred_author=preferred_author)
     changelog_dir = (task_dir / "evidence" / "changelog") if task_dir else None
     if changelog_dir:
         changelog_dir.mkdir(parents=True, exist_ok=True)
@@ -326,7 +366,7 @@ def scaffold_changelog_draft(
 ) -> Path:
     """
     Create an optional standardized Markdown draft inside `<task_dir>/evidence/changelog/`.
-    Kinds: `review` | `re-review` | `approved` | `merged` | `pm-et`
+    Kinds: `review` | `review-status` | `re-review` | `approved` | `merged` | `pm-et`
     """
     snapshot = inspect_clickup_task(task_id, repo_dir=repo_dir, do_sync=not bool(find_task_dir(task_id, repo_dir)))
     if not snapshot["changelog_dir"]:
@@ -353,6 +393,43 @@ def scaffold_changelog_draft(
             "  - **Fix**: Specific fix direction.\n\n"
             "### 2. Nice-to-fix *(optional, non-blocking)*\n\n"
             "- `path/to/file:line`: Optional polish note.\n"
+        )
+    elif kind == "review-status":
+        if snapshot["is_mr_dedicate"]:
+            raise RuntimeError(
+                f"Task {task_id} is an MR Dedicate project ([JiraMR]) — ClickUp internal status draft is forbidden by policy."
+            )
+        out_path = c_dir / f"{mr_tag}_review_status.md"
+        br_note = (
+            f" (branch `{source_branch}` -> `{target_branch}`, commit `{short_sha or 'HEAD'}`, đã review — Request Changes, chưa merge)"
+            if source_branch and target_branch
+            else f" (commit `{short_sha or 'HEAD'}`, đã review — Request Changes, chưa merge)"
+        )
+        s_bullets = "\n".join(f"- {s}" for s in (scope_lines or ["Review PR theo Acceptance Criteria và quality gates."]))
+        f_bullets = "\n".join(
+            f"- {f}"
+            for f in (
+                focus_lines
+                or [
+                    f"Automated checks ({checks_summary or 'lint/typecheck/tests'}) PASS; cần xử lý các điểm dưới đây trước khi merge:",
+                    "**Must Fix**: mô tả lỗi và hướng sửa.",
+                    "**Should Fix**: mô tả điểm cần bổ sung.",
+                    f"{dev_call.capitalize()} cập nhật xong đẩy commit mới rồi báo lại để re-review và merge nhé.",
+                ]
+            )
+        )
+        extra_block = ""
+        if notes_lines:
+            extra_block = "\n\nLưu ý cần theo dõi:\n" + "\n".join(f"- {n}" for n in notes_lines)
+        content = (
+            f"{dev_sal['handle']}\n\n"
+            "Status update: INTERNAL REVIEWED/MERGED\n\n"
+            "Pull Request:\n"
+            f"- {mr_url}{br_note}\n\n"
+            "Scope:\n"
+            f"{s_bullets}\n\n"
+            "Review focus:\n"
+            f"{f_bullets}{extra_block}\n"
         )
     elif kind == "re-review":
         r_num = max(2, round_num)

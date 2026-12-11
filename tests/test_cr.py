@@ -31,14 +31,34 @@ SCRIPTS_DIR = SKILL_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from clickup_bridge import extract_design_and_preview_links, resolve_member_salutation, validate_clickup_draft
+from clickup_bridge import (
+    extract_design_and_preview_links,
+    resolve_member_salutation,
+    scaffold_changelog_draft,
+    validate_clickup_draft,
+)
 from context_radar import scan_context_radar
-from cr import compute_multi_mr_overlaps
+from cr import _resolve_fallback_last_reviewed_sha, compute_multi_mr_overlaps
 from diff_risk_audit import scan_added_lines, scan_diff_risks
 from env_paths import resolve_forbidden_identity_terms, resolve_process_task_root, resolve_workspaces_roots
 from gitlab_cdp import GitLabClient, validate_markdown_draft_file
-from repo_resolver import detect_repo_stack, extract_clickup_task_id, normalize_git_remote, parse_pr_url
-from worktree_verify import discover_quality_commands, extract_token_budgeted_diff, run_worktree_verification
+from repo_resolver import (
+    detect_repo_stack,
+    discover_project_context_files,
+    extract_clickup_task_id,
+    normalize_git_remote,
+    parse_pr_url,
+)
+from worktree_verify import (
+    _exec_single_gate,
+    _symlink_workspace_node_modules,
+    discover_quality_commands,
+    extract_token_budgeted_diff,
+    is_generated_path,
+    resolve_node_bin_dir,
+    run_worktree_verification,
+    scan_hygiene_and_secrets,
+)
 
 
 class TestPortabilityAndEnvPaths(unittest.TestCase):
@@ -603,6 +623,306 @@ class TestCompositeParallelGatesAndRadar(unittest.TestCase):
             self.assertIn("Python", stacks)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestV220Enhancements(unittest.TestCase):
+    def test_resolve_node_bin_dir_and_non_login_gate_preserves_path(self):
+        tmp = Path(tempfile.mkdtemp(prefix="cr-node-"))
+        try:
+            nvm_dir = tmp / "nvm"
+            bin24 = nvm_dir / "versions" / "node" / "v24.21.0" / "bin"
+            bin20 = nvm_dir / "versions" / "node" / "v20.17.0" / "bin"
+            bin24.mkdir(parents=True)
+            bin20.mkdir(parents=True)
+            node_name = "node.exe" if sys.platform.startswith("win") else "node"
+            (bin24 / node_name).write_text("#!/bin/sh\necho v24.21.0\n", encoding="utf-8")
+            (bin20 / node_name).write_text("#!/bin/sh\necho v20.17.0\n", encoding="utf-8")
+            if not sys.platform.startswith("win"):
+                os.chmod(bin24 / node_name, 0o755)
+                os.chmod(bin20 / node_name, 0o755)
+
+            repo_nvmrc = tmp / "repo-nvmrc"
+            repo_nvmrc.mkdir()
+            (repo_nvmrc / ".nvmrc").write_text("24\n", encoding="utf-8")
+
+            repo_eng = tmp / "repo-eng"
+            repo_eng.mkdir()
+            (repo_eng / "package.json").write_text('{"engines":{"node":">=24.0.0"}}', encoding="utf-8")
+
+            with patch.dict(os.environ, {"NVM_DIR": str(nvm_dir)}):
+                self.assertEqual(resolve_node_bin_dir(repo_nvmrc), bin24.resolve())
+                self.assertEqual(resolve_node_bin_dir(repo_eng), bin24.resolve())
+
+            env = os.environ.copy()
+            env["PATH"] = f"{bin24}{os.pathsep}{env.get('PATH', '')}"
+            res = _exec_single_gate("node:check", "node -v", repo_nvmrc, env)
+            self.assertTrue(res["passed"], f"Expected non-login gate to preserve PATH, got: {res}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_workspace_symlinks_generated_diff_exclusion_and_scoped_prettier(self):
+        tmp = Path(tempfile.mkdtemp(prefix="cr-ws-"))
+        try:
+            # 1. Symlink workspace node_modules
+            src_repo = tmp / "src_repo"
+            wt_repo = tmp / "wt_repo"
+            (src_repo / "node_modules").mkdir(parents=True)
+            (src_repo / "apps" / "web" / "node_modules").mkdir(parents=True)
+            (src_repo / "packages" / "db" / "node_modules").mkdir(parents=True)
+            (wt_repo / "apps" / "web").mkdir(parents=True)
+            (wt_repo / "packages" / "db").mkdir(parents=True)
+            (wt_repo / "pnpm-workspace.yaml").write_text("packages:\n  - apps/*\n  - packages/*\n", encoding="utf-8")
+            (wt_repo / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+            (wt_repo / "package.json").write_text(
+                '{"scripts":{"format:check":"prettier --check .","lint":"eslint ."}}',
+                encoding="utf-8",
+            )
+            (wt_repo / "apps" / "web" / "page.tsx").write_text("export const x = 1;\n", encoding="utf-8")
+            (wt_repo / "packages" / "db" / "0001_snapshot.json").write_text("{}\n", encoding="utf-8")
+
+            _symlink_workspace_node_modules(src_repo, wt_repo)
+            self.assertTrue((wt_repo / "node_modules").is_symlink())
+            self.assertTrue((wt_repo / "apps" / "web" / "node_modules").is_symlink())
+            self.assertTrue((wt_repo / "packages" / "db" / "node_modules").is_symlink())
+
+            self.assertTrue(is_generated_path("pnpm-lock.yaml"))
+            self.assertTrue(is_generated_path("packages/db/migrations/meta/0071_snapshot.json"))
+            self.assertFalse(is_generated_path("apps/web/page.tsx"))
+
+            cmds = dict(
+                discover_quality_commands(
+                    wt_repo,
+                    ["apps/web/page.tsx", "packages/db/0001_snapshot.json", "pnpm-lock.yaml"],
+                )
+            )
+            self.assertIn("package:format:check", cmds)
+            self.assertIn("pnpm exec prettier --check 'apps/web/page.tsx'", cmds["package:format:check"])
+            self.assertNotIn("0001_snapshot.json", cmds["package:format:check"])
+
+            # 2. extract_token_budgeted_diff excludes generated snapshots/lockfiles by default
+            git_repo = tmp / "git_repo"
+            git_repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=git_repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "qa.test@example.com"], cwd=git_repo, check=True)
+            subprocess.run(["git", "config", "user.name", "QA Tester"], cwd=git_repo, check=True)
+            (git_repo / "src.ts").write_text("export const a = 1;\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=git_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=git_repo, check=True, capture_output=True)
+
+            subprocess.run(["git", "checkout", "-b", "feat/snap"], cwd=git_repo, check=True, capture_output=True)
+            (git_repo / "src.ts").write_text("export const a = 2;\n", encoding="utf-8")
+            (git_repo / "0001_snapshot.json").write_text('{"huge":"snapshot"}\n', encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=git_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "update"], cwd=git_repo, check=True, capture_output=True)
+            sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=git_repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            diff_txt = extract_token_budgeted_diff(git_repo, "main", sha, max_lines=200)
+            self.assertIn("export const a = 2;", diff_txt)
+            self.assertNotIn("huge", diff_txt)
+            self.assertIn("excluded 1 generated/lock file(s)", diff_txt)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_hygiene_warns_non_blocking_on_archive_and_internal_estimate_docs(self):
+        tmp_repo = Path(tempfile.mkdtemp(prefix="cr-hyg-"))
+        try:
+            subprocess.run(["git", "init", "-b", "main"], cwd=tmp_repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "qa.test@example.com"], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "config", "user.name", "QA Tester"], cwd=tmp_repo, check=True)
+            (tmp_repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_repo, check=True, capture_output=True)
+
+            subprocess.run(["git", "checkout", "-b", "feat/accidental"], cwd=tmp_repo, check=True, capture_output=True)
+            (tmp_repo / "docs" / "estimates").mkdir(parents=True)
+            (tmp_repo / "docs" / "estimates" / "et.md").write_text("ET vibe coding 40h\n", encoding="utf-8")
+            (tmp_repo / "bundle.zip").write_bytes(b"PK\x03\x04dummy")
+            subprocess.run(["git", "add", "."], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "oops"], cwd=tmp_repo, check=True, capture_output=True)
+            sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=tmp_repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            hyg = scan_hygiene_and_secrets(
+                tmp_repo,
+                "main",
+                sha,
+                [
+                    {"path": "docs/estimates/et.md", "status": "A"},
+                    {"path": "bundle.zip", "status": "A"},
+                ],
+            )
+            self.assertTrue(hyg["passed"])
+            joined = "\n".join(hyg["warnings"])
+            self.assertIn("bundle.zip", joined)
+            self.assertIn("docs/estimates/et.md", joined)
+        finally:
+            shutil.rmtree(tmp_repo, ignore_errors=True)
+
+    def test_multi_assignee_salutation_and_review_status_draft(self):
+        cfg = {
+            "clickup": {
+                "member_salutations": {
+                    "default_call": "em",
+                    "default_self": "anh",
+                    "members": {
+                        "1": {"name": "Alice Nguyen", "email": "alicen@example.com", "call": "chị", "self": "em"},
+                        "2": {"name": "Bob Reviewer", "email": "bobr@example.com", "call": "anh", "self": "em"},
+                    },
+                }
+            }
+        }
+        res = resolve_member_salutation(
+            "Alice Nguyen (alicen), Bob Reviewer",
+            config=cfg,
+            preferred_author="alicen",
+        )
+        self.assertEqual(res["handle"], "@alicen")
+        self.assertEqual(res["call"], "chị")
+        self.assertEqual(res["self"], "em")
+
+        res_unk = resolve_member_salutation("Dev One (dev1), Bob Reviewer", config=cfg, preferred_author="dev1")
+        self.assertEqual(res_unk["handle"], "@dev1")
+
+        # Verify scaffold_changelog_draft(..., kind="review-status") passes validate_clickup_draft
+        tmp = Path(tempfile.mkdtemp(prefix="cr-rs-"))
+        try:
+            task_dir = tmp / "tasks" / "86eq7k2m9"
+            task_dir.mkdir(parents=True)
+            (task_dir / "raw_data_clickup.json").write_text(
+                '{"status": "internal code review/merge", "assignee": "Alice Nguyen (alicen), Bob Reviewer"}',
+                encoding="utf-8",
+            )
+            with patch("clickup_bridge.find_task_dir", return_value=task_dir), patch(
+                "clickup_bridge.load_task_sync_config", return_value=cfg
+            ):
+                draft = scaffold_changelog_draft(
+                    "86eq7k2m9",
+                    kind="review-status",
+                    iid=236,
+                    mr_url="https://gitlab.example.com/org/repo/-/merge_requests/236",
+                    source_branch="feat/x",
+                    target_branch="main",
+                    short_sha="a1b2c3d",
+                    checks_summary="lint, typecheck",
+                )
+            self.assertEqual(draft.name, "mr236_review_status.md")
+            ok, errs = validate_clickup_draft(draft, target_status="internal reviewed/merged")
+            self.assertTrue(ok, f"Expected valid review-status draft, got: {errs}")
+            txt = draft.read_text(encoding="utf-8")
+            self.assertIn("Request Changes, chưa merge", txt)
+            self.assertIn("@alicen", txt)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_parent_constraints_monorepo_stack_and_fallback_sha(self):
+        tmp = Path(tempfile.mkdtemp(prefix="cr-parent-"))
+        try:
+            ws = tmp / "workspace"
+            repo = ws / "monorepo"
+            (ws / "tasks").mkdir(parents=True)
+            (ws / "AGENTS.md").write_text("# Workspace Guide\n", encoding="utf-8")
+            (ws / "tasks" / "CONSTRAINTS.md").write_text(
+                "- Code review comments are posted on ClickUp only (do not post review comments on GitLab).\n",
+                encoding="utf-8",
+            )
+            (repo / "apps" / "web").mkdir(parents=True)
+            (repo / "apps" / "api").mkdir(parents=True)
+            (repo / "pnpm-workspace.yaml").write_text("packages:\n  - apps/*\n", encoding="utf-8")
+            (repo / "package.json").write_text('{"name":"mono","private":true}', encoding="utf-8")
+            (repo / "apps" / "web" / "package.json").write_text('{"dependencies":{"next":"16.0.0"}}', encoding="utf-8")
+            (repo / "apps" / "api" / "package.json").write_text(
+                '{"dependencies":{"fastify":"5.0.0","drizzle-orm":"0.40.0"}}', encoding="utf-8"
+            )
+
+            ctx = discover_project_context_files(repo)
+            self.assertIn(str((ws / "AGENTS.md").resolve()), ctx["instruction_files"])
+            self.assertEqual(ctx["constraints_file"], str((ws / "tasks" / "CONSTRAINTS.md").resolve()))
+            self.assertEqual(ctx["preferred_review_channel"], "clickup-only")
+            self.assertIn("Next.js / React", ctx["detected_stack"])
+            self.assertIn("Backend API (Node/TypeScript)", ctx["detected_stack"])
+
+            # Verify fallback_last_reviewed_sha from .probes
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "qa.test@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "QA Tester"], cwd=repo, check=True)
+            (repo / "a.txt").write_text("1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "c1"], cwd=repo, check=True, capture_output=True)
+            sha1 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            (repo / "a.txt").write_text("2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "c2"], cwd=repo, check=True, capture_output=True)
+            sha2 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+            t_dir = ws / "tasks" / "86eq7k2m9"
+            probes = t_dir / "evidence" / ".probes"
+            probes.mkdir(parents=True)
+            (probes / f"mr_10_verify_{sha1[:7]}.json").write_text(f'{{"head_sha":"{sha1}"}}', encoding="utf-8")
+
+            fb = _resolve_fallback_last_reviewed_sha(repo, t_dir, 10, sha2, [])
+            self.assertEqual(fb, sha1)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_drizzle_sql_tagged_template_exempt_and_html_p_nesting_fix(self):
+        # 1. Standalone diff_risk_audit
+        added = {
+            "src/api/fee-configs.ts": [
+                (10, "await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`fee:${code}`}))`);"),
+                (11, "await db.execute(Prisma.sql`SELECT * FROM users WHERE id = ${id}`);"),
+                (12, "await tx.execute(sql.raw(`SELECT * FROM users WHERE id = ${id}`));"),
+                (13, "const raw = `SELECT * FROM users WHERE id = ${id}`;"),
+            ]
+        }
+        res = scan_added_lines(added)
+        sql_lines = [f["line"] for f in res["findings"] if f["rule"] == "SQL_INTERPOLATION"]
+        self.assertEqual(sql_lines, [12, 13])
+
+        # 2. SSOT process-task/audit_diff_quality.py via git repo
+        tmp_repo = Path(tempfile.mkdtemp(prefix="cr-orm-"))
+        try:
+            subprocess.run(["git", "init", "-b", "main"], cwd=tmp_repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "qa.test@example.com"], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "config", "user.name", "QA Tester"], cwd=tmp_repo, check=True)
+            (tmp_repo / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_repo, check=True, capture_output=True)
+
+            subprocess.run(["git", "checkout", "-b", "feat/orm"], cwd=tmp_repo, check=True, capture_output=True)
+            (tmp_repo / "app.ts").write_text(
+                "export async function lock(tx: any, code: string) {\n"
+                "  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`fee:${code}`}))`);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (tmp_repo / "view.tsx").write_text(
+                "export const V = () => (<>\n"
+                "  <p>Header text</p>\n"
+                "  <div>Sibling block</div>\n"
+                "</>);\n",
+                encoding="utf-8",
+            )
+            (tmp_repo / "bad.tsx").write_text(
+                "export const B = () => (<p><div>Invalid nested block</div></p>);\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "add"], cwd=tmp_repo, check=True, capture_output=True)
+            head_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=tmp_repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            ssot_scan = scan_diff_risks(tmp_repo, "main", head_sha)
+            self.assertEqual(ssot_scan["critical_count"], 0, f"Unexpected SQL critical finding: {ssot_scan}")
+
+            radar = scan_context_radar(tmp_repo, "main", head_sha, ["app.ts", "view.tsx", "bad.tsx"])
+            p_hints = [h for h in radar["ui_a11y_hints"] if h["category"] == "HTML_INVALID_P_NESTING"]
+            self.assertEqual([h["file"] for h in p_hints], ["bad.tsx"])
+        finally:
+            shutil.rmtree(tmp_repo, ignore_errors=True)
 
 
 if __name__ == "__main__":

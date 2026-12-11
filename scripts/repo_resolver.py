@@ -293,8 +293,48 @@ def _exists_in_tasks_roots(token: str, roots: List[Path]) -> bool:
     return False
 
 
+_BACKEND_JS_DEPS = {"fastify", "express", "@nestjs/core", "hono", "drizzle-orm", "prisma", "@prisma/client"}
+_CLICKUP_ONLY_CHANNEL_RE = re.compile(
+    r"(?:clickup\s+only|do\s+not\s+post\s+review\s+comments\s+on\s+gitlab|chỉ\s+comment\s+(?:trên\s+)?clickup)",
+    re.IGNORECASE,
+)
+
+
+def _collect_js_deps_and_configs(repo_dir: Path) -> Tuple[Dict[str, str], List[Path]]:
+    """Collect root + workspace subpackage dependencies and package directories."""
+    deps: Dict[str, str] = {}
+    pkg_dirs: List[Path] = [repo_dir]
+    has_workspaces = (repo_dir / "pnpm-workspace.yaml").is_file()
+
+    root_pkg = repo_dir / "package.json"
+    if root_pkg.is_file():
+        try:
+            pkg = json.loads(root_pkg.read_text(encoding="utf-8"))
+        except Exception:
+            pkg = {}
+        deps.update(pkg.get("dependencies") or {})
+        deps.update(pkg.get("devDependencies") or {})
+        if pkg.get("workspaces"):
+            has_workspaces = True
+
+    if has_workspaces:
+        sub_pkgs: List[Path] = []
+        for pattern in ("apps/*/package.json", "packages/*/package.json"):
+            sub_pkgs.extend(sorted(repo_dir.glob(pattern)))
+        for sub_pkg in sub_pkgs[:15]:
+            pkg_dirs.append(sub_pkg.parent)
+            try:
+                sp = json.loads(sub_pkg.read_text(encoding="utf-8"))
+            except Exception:
+                sp = {}
+            deps.update(sp.get("dependencies") or {})
+            deps.update(sp.get("devDependencies") or {})
+
+    return deps, pkg_dirs
+
+
 def detect_repo_stack(repo_dir: Path) -> List[str]:
-    """Fast (<5ms) stack/platform detector matching `references/platform_lenses.md` sections."""
+    """Fast (<10ms) stack/platform detector matching `references/platform_lenses.md` sections."""
     stacks: List[str] = []
 
     if (repo_dir / "config" / "settings_schema.json").is_file() and (
@@ -315,19 +355,24 @@ def detect_repo_stack(repo_dir: Path) -> List[str]:
         stacks.append("BigCommerce Stencil")
 
     pkg_file = repo_dir / "package.json"
-    if pkg_file.is_file():
-        try:
-            pkg = json.loads(pkg_file.read_text(encoding="utf-8"))
-        except Exception:
-            pkg = {}
-        deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
-        if "next" in deps or (repo_dir / "next.config.js").is_file() or (repo_dir / "next.config.mjs").is_file() or (repo_dir / "next.config.ts").is_file():
+    if pkg_file.is_file() or (repo_dir / "pnpm-workspace.yaml").is_file():
+        deps, pkg_dirs = _collect_js_deps_and_configs(repo_dir)
+        has_next_cfg = any(
+            (d / cfg).is_file()
+            for d in pkg_dirs
+            for cfg in ("next.config.js", "next.config.mjs", "next.config.ts")
+        )
+        has_nuxt_cfg = any((d / "nuxt.config.ts").is_file() for d in pkg_dirs)
+        if "next" in deps or has_next_cfg:
             stacks.append("Next.js / React")
-        elif "nuxt" in deps or "vue" in deps or (repo_dir / "nuxt.config.ts").is_file():
+        elif "nuxt" in deps or "vue" in deps or has_nuxt_cfg:
             stacks.append("Vue / Nuxt")
         elif "react" in deps:
             stacks.append("React")
-        elif not stacks:
+
+        if any(dep in deps for dep in _BACKEND_JS_DEPS):
+            stacks.append("Backend API (Node/TypeScript)")
+        elif not stacks and pkg_file.is_file():
             stacks.append("Node / TypeScript")
 
     if (repo_dir / "artisan").is_file() or (
@@ -353,14 +398,40 @@ def detect_repo_stack(repo_dir: Path) -> List[str]:
 
 
 def discover_project_context_files(repo_dir: Path, hints: Optional[List[str]] = None) -> Dict[str, object]:
-    """Discover project instruction files, constraints, detected stack, and matching spec documents dynamically."""
-    instruction_files = []
-    for candidate in ("AGENTS.md", "CLAUDE.md", ".gemini.md", "docs/AGENTS.md"):
-        p = repo_dir / candidate
-        if p.is_file():
-            instruction_files.append(str(p))
+    """Discover project instruction files, constraints (repo or workspace parent), detected stack, and matching specs."""
+    instruction_files: List[str] = []
+    search_bases = [repo_dir]
+    if repo_dir.parent != repo_dir:
+        search_bases.append(repo_dir.parent)
 
-    constraints_file = repo_dir / "tasks" / "CONSTRAINTS.md"
+    for base in search_bases:
+        for candidate in ("AGENTS.md", "CLAUDE.md", ".gemini.md", "docs/AGENTS.md"):
+            p = base / candidate
+            if p.is_file():
+                resolved = str(p.resolve())
+                if resolved not in instruction_files:
+                    instruction_files.append(resolved)
+
+    constraints_path: Optional[Path] = None
+    for base in search_bases:
+        cand = base / "tasks" / "CONSTRAINTS.md"
+        if cand.is_file():
+            constraints_path = cand.resolve()
+            break
+
+    constraints_rules: List[str] = []
+    preferred_review_channel: Optional[str] = None
+    if constraints_path:
+        c_text = constraints_path.read_text(encoding="utf-8", errors="ignore")
+        for raw_line in c_text.splitlines():
+            line = raw_line.strip()
+            if line.startswith(("-", "*")) and len(line) > 2:
+                constraints_rules.append(line.lstrip("-* ").strip())
+                if len(constraints_rules) >= 10:
+                    break
+        if _CLICKUP_ONLY_CHANNEL_RE.search(c_text):
+            preferred_review_channel = "clickup-only"
+
     spec_dirs = []
     for d in ("docs/tasks", "docs/blueprint", "docs/architecture", "docs/specs", "docs"):
         dp = repo_dir / d
@@ -380,7 +451,9 @@ def discover_project_context_files(repo_dir: Path, hints: Optional[List[str]] = 
     return {
         "detected_stack": detect_repo_stack(repo_dir),
         "instruction_files": instruction_files,
-        "constraints_file": str(constraints_file) if constraints_file.is_file() else None,
+        "constraints_file": str(constraints_path) if constraints_path else None,
+        "constraints_rules": constraints_rules,
+        "preferred_review_channel": preferred_review_channel,
         "spec_dirs": spec_dirs,
         "matched_specs": matched_specs[:15],
     }

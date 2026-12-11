@@ -42,7 +42,7 @@ ATTR_DISPLAY_GRID_FLEX_RE = re.compile(r"\[data-[A-Za-z0-9_-]+[^\]]*\](?!:not\(\
 BROAD_SELECTOR_RE = re.compile(r"(?:^\s*body\s+\.button\b|html\.[A-Za-z0-9_-]+\s+\.[A-Za-z0-9_-]+\s*\{[^}]*overflow\s*:\s*hidden)")
 
 ARIA_HIDDEN_INTERACTIVE_RE = re.compile(r"""aria-hidden\s*=\s*['"]true['"][^>]*>.*?(?:<a\b|<button\b|tabindex\s*=)""", re.IGNORECASE)
-P_TAG_BLOCK_HELPER_RE = re.compile(r"""<p\b[^>]*>.*?(?:\bdefault_errors\b|<div\b|<ul\b)""", re.IGNORECASE)
+P_TAG_BLOCK_HELPER_RE = re.compile(r"""<p\b[^>]*>(?:(?!</p>).)*?(?:\bdefault_errors\b|<div\b|<ul\b)""", re.IGNORECASE)
 ROLE_ALERT_STATUS_RE = re.compile(r"""\brole\s*=\s*['"](?:alert|status)['"]""", re.IGNORECASE)
 ARIA_LIVE_RE = re.compile(r"""\baria-live\s*=\s*['"](?:polite|assertive)['"]""", re.IGNORECASE)
 

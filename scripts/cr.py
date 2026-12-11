@@ -59,6 +59,7 @@ from repo_resolver import (
 from worktree_verify import (
     extract_token_budgeted_diff,
     fetch_mr_refs,
+    is_generated_path,
     run_cmd,
     run_worktree_verification,
 )
@@ -107,6 +108,66 @@ def _collect_known_tasks_roots(repo_dir: Path) -> List[Path]:
             if cand.is_dir() and cand not in roots:
                 roots.append(cand)
     return roots
+
+
+def _resolve_fallback_last_reviewed_sha(
+    repo_dir: Path,
+    task_dir: Optional[Path],
+    iid: int,
+    current_head_sha: str,
+    recent_comments: List[Dict[str, str]],
+) -> Optional[str]:
+    """
+    For ClickUp-only projects where no review comment exists on GitLab, infer the prior
+    reviewed commit SHA from `.probes/mr_<iid>_verify_*.json` or ClickUp comments.
+    """
+    def _is_prior_valid_sha(cand: str) -> Optional[str]:
+        c = (cand or "").strip()
+        if not c or current_head_sha.lower().startswith(c.lower()) or c.lower().startswith(current_head_sha.lower()):
+            return None
+        chk = run_cmd(["git", "rev-parse", "--verify", f"{c}^{{commit}}"], cwd=repo_dir, timeout=5)
+        if chk.returncode == 0:
+            resolved = chk.stdout.strip()
+            if resolved != current_head_sha:
+                return resolved
+        return None
+
+    if task_dir and task_dir.is_dir():
+        probes_dir = task_dir / "evidence" / ".probes"
+        if probes_dir.is_dir():
+            probe_files = sorted(
+                probes_dir.glob(f"mr_{iid}_verify_*.json"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for pf in probe_files:
+                try:
+                    data = json.loads(pf.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                valid = _is_prior_valid_sha(str(data.get("head_sha") or ""))
+                if valid:
+                    return valid
+
+        ticket_md = task_dir / "00_clickup_ticket.md"
+        if ticket_md.is_file():
+            txt = ticket_md.read_text(encoding="utf-8", errors="ignore")
+            if "## Comments" in txt:
+                txt = txt.split("## Comments", 1)[1]
+            matches = re.findall(r"\bcommit\s+`?([0-9a-f]{7,40})`?", txt, flags=re.IGNORECASE)
+            for cand in reversed(matches):
+                valid = _is_prior_valid_sha(cand)
+                if valid:
+                    return valid
+
+    for rc in reversed(recent_comments or []):
+        matches = re.findall(r"\bcommit\s+`?([0-9a-f]{7,40})`?", rc.get("preview") or "", flags=re.IGNORECASE)
+        for cand in reversed(matches):
+            valid = _is_prior_valid_sha(cand)
+            if valid:
+                return valid
+
+    return None
 
 
 def _run_intake_core(
@@ -193,11 +254,28 @@ def _run_intake_core(
     )
 
     clickup_info: Optional[Dict[str, Any]] = None
+    preferred_author = str(mr_meta.get("author") or mr_meta.get("author_name") or "").strip()
     if task_id:
-        clickup_info = inspect_clickup_task(task_id, repo_dir=repo_dir, do_sync=not no_sync)
+        clickup_info = inspect_clickup_task(
+            task_id,
+            repo_dir=repo_dir,
+            do_sync=not no_sync,
+            preferred_author=preferred_author,
+        )
 
     hint_tokens = re.findall(r"[A-Za-z]+-\d+|[A-Za-z0-9]{4,}", f"{source_branch} {mr_meta.get('title', '')}")
     project_ctx = discover_project_context_files(repo_dir, hints=hint_tokens[:8])
+
+    fallback_last_reviewed_sha: Optional[str] = None
+    if not mr_meta.get("last_reviewed_sha"):
+        t_dir = Path(clickup_info["task_dir"]) if clickup_info and clickup_info.get("task_dir") else None
+        fallback_last_reviewed_sha = _resolve_fallback_last_reviewed_sha(
+            repo_dir=repo_dir,
+            task_dir=t_dir,
+            iid=parsed.iid,
+            current_head_sha=refs["head_sha"],
+            recent_comments=(clickup_info or {}).get("recent_comments") or [],
+        )
 
     mr_links = extract_design_and_preview_links(mr_meta.get("description") or "")
     figma_urls = list(dict.fromkeys(((clickup_info or {}).get("figma_urls") or []) + mr_links["figma_urls"]))
@@ -209,6 +287,7 @@ def _run_intake_core(
         "git_refs": refs,
         "commits": commit_subjects[:25],
         "mr_metadata": mr_meta,
+        "fallback_last_reviewed_sha": fallback_last_reviewed_sha,
         "gitlab_auth_warning": auth_warning,
         "clickup_task_id": task_id,
         "clickup": clickup_info,
@@ -267,6 +346,8 @@ def _print_intake_summary(p: Dict[str, Any]) -> None:
         print("Delete Branch : [!] CHECKED on MR (cr.py will auto-uncheck before merge)")
     if mr.get("last_reviewed_sha"):
         print(f"Last Reviewed : {mr['last_reviewed_sha']}")
+    elif p.get("fallback_last_reviewed_sha"):
+        print(f"Last Reviewed : {p['fallback_last_reviewed_sha']} (local probe/ClickUp)")
     if p.get("gitlab_auth_warning"):
         print(f"GitLab Auth   : [!] {p['gitlab_auth_warning']}")
     if p.get("clickup_task_id"):
@@ -290,6 +371,10 @@ def _print_intake_summary(p: Dict[str, Any]) -> None:
     print(f"Project Docs  : {', '.join(ctx['instruction_files']) or 'none'}")
     if ctx.get("constraints_file"):
         print(f"Constraints   : {ctx['constraints_file']}")
+    if ctx.get("preferred_review_channel"):
+        print(f"Review Channel: {ctx['preferred_review_channel']} (from CONSTRAINTS.md)")
+    for rule in (ctx.get("constraints_rules") or [])[:3]:
+        print(f"Constraint    : {rule[:160]}")
     if ctx.get("matched_specs"):
         print(f"Matched Specs : {', '.join(ctx['matched_specs'][:5])}")
 
@@ -341,7 +426,7 @@ def _review_single_mr(args: argparse.Namespace, mr_url: str) -> Dict[str, Any]:
     repo_dir = Path(intake["repo_dir"])
     refs = intake["git_refs"]
     mr = intake.get("mr_metadata") or {}
-    since_sha = args.since_sha or mr.get("last_reviewed_sha")
+    since_sha = args.since_sha or mr.get("last_reviewed_sha") or intake.get("fallback_last_reviewed_sha")
 
     receipt_path: Optional[Path] = None
     cu = intake.get("clickup") or {}
@@ -507,6 +592,10 @@ def _print_verify_summary(r: Dict[str, Any], compact_files: bool = False) -> Non
         for k in ("blacklist_violations", "secret_leaks", "identity_leaks"):
             if h[k]:
                 print(f"  - {k}: {', '.join(h[k])}")
+    if h.get("warnings"):
+        print(f"Hygiene Warn  : {len(h['warnings'])} warning(s)")
+        for w in h["warnings"][:8]:
+            print(f"  - {w}")
     if r.get("diff_risk_scan"):
         drs = r["diff_risk_scan"]
         crit = drs.get("critical_count", 0)
@@ -543,12 +632,16 @@ def _print_verify_summary(r: Dict[str, Any], compact_files: bool = False) -> Non
             for h_item in hints[:8]:
                 print(f"  - [{h_item['category']}] {h_item['file']}:{h_item['line']} — {h_item['detail']}")
     if compact_files and diff.get("files"):
-        top = sorted(diff["files"], key=lambda x: x["added"] + x["deleted"], reverse=True)[:15]
+        src_files = [f for f in diff["files"] if not is_generated_path(f["path"])]
+        gen_files = [f for f in diff["files"] if is_generated_path(f["path"])]
+        top = sorted(src_files, key=lambda x: x["added"] + x["deleted"], reverse=True)[:15]
         print("Changed Files (top by delta):")
         for f in top:
             print(f"  [{f['status']}] {f['path']} (+{f['added']}/-{f['deleted']})")
-        if len(diff["files"]) > 15:
-            print(f"  ... +{len(diff['files']) - 15} more files")
+        if len(src_files) > 15:
+            print(f"  ... +{len(src_files) - 15} more source files")
+        if gen_files:
+            print(f"  Generated/lock: {len(gen_files)} file(s)")
 
 
 def cmd_diff(args: argparse.Namespace) -> int:
@@ -949,7 +1042,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 11. clickup-draft
     p_cu_dr = sub.add_parser("clickup-draft", help="Optionally scaffold standardized review/changelog Markdown inside evidence/changelog/")
     p_cu_dr.add_argument("task_id", help="ClickUp Task ID")
-    p_cu_dr.add_argument("--kind", required=True, choices=["review", "re-review", "approved", "merged", "pm-et"])
+    p_cu_dr.add_argument("--kind", required=True, choices=["review", "review-status", "re-review", "approved", "merged", "pm-et"])
     p_cu_dr.add_argument("--repo", help="Optional local repository path")
     p_cu_dr.add_argument("--iid", type=int, help="MR IID or PR number")
     p_cu_dr.add_argument("--round", type=int, default=2, help="Re-review round number (default: 2)")

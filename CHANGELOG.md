@@ -1,5 +1,19 @@
 # Changelog — `pr-code-review`
 
+## `v2.2.0` — `2026-12-11`
+
+- **Worktree Runtime, Monorepo & Diff Hygiene ([scripts/worktree_verify.py](scripts/worktree_verify.py)):**
+  - Auto-resolve `.nvmrc` / `.node-version` / `engines.node` across `nvm`, `fnm`, `volta`, and `asdf` into `PATH` and run gates via non-login `bash -c` so injected Node versions are preserved.
+  - Run `pnpm install --frozen-lockfile --prefer-offline` (with `--offline` fallback) inside detached worktrees for `pnpm-workspace.yaml` / `pnpm-lock.yaml` repos, and symlink workspace `node_modules` for npm/yarn/bun repos.
+  - Exclude lockfiles and generated snapshots (`*_snapshot.json`, `*.snap`, `*.min.*`, `*.map`) from default diff budget, scope `format:check` to changed files with legacy-only warning fallback, and add non-blocking hygiene warnings for large binaries and internal estimation docs.
+- **Multi-Repo Context, Monorepo Stack & ClickUp-Only Workflow ([scripts/repo_resolver.py](scripts/repo_resolver.py), [scripts/clickup_bridge.py](scripts/clickup_bridge.py), [scripts/cr.py](scripts/cr.py)):**
+  - Discover workspace-parent `AGENTS.md` / `tasks/CONSTRAINTS.md` rules and auto-detect `clickup-only` review channel.
+  - Detect frontend + backend stacks across `pnpm-workspace.yaml` / `workspaces` monorepos.
+  - Fix comma-separated multi-assignee ClickUp salutation matching (prioritizing MR author), add `clickup-draft --kind review-status`, and infer fallback `last_reviewed_sha` from `.probes` / ClickUp comments.
+- **Scanner Accuracy & Review Depth ([scripts/diff_risk_audit.py](scripts/diff_risk_audit.py), [scripts/context_radar.py](scripts/context_radar.py), [SKILL.md](SKILL.md), `references/`):**
+  - Exempt safe ORM tagged-template SQL (`sql\`...\`` / `Prisma.sql\`...\``) from `SQL_INTERPOLATION` (synced with `process-task`) and prevent `HTML_INVALID_P_NESTING` from matching across `</p>`.
+  - Add Large-PR Full-Read Gate, Test Authenticity Audit, Local Test DB & Baseline Attribution, Timezone Parity, Role-Based Payload Redaction, and Transaction Boundary / Lock Ordering guidance.
+
 ## `v2.1.0` — `2026-12-10`
 
 - **Unified Review & Merge Orchestrator ([scripts/cr.py](scripts/cr.py)):**
