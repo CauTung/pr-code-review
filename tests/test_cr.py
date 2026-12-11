@@ -17,6 +17,8 @@ Verifies:
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime, timedelta
+import json
 import os
 from pathlib import Path
 import shutil
@@ -39,8 +41,17 @@ from clickup_bridge import (
 )
 from context_radar import scan_context_radar
 from cr import _resolve_fallback_last_reviewed_sha, compute_multi_mr_overlaps
-from diff_risk_audit import scan_added_lines, scan_diff_risks
-from env_paths import resolve_forbidden_identity_terms, resolve_process_task_root, resolve_workspaces_roots
+from diff_risk_audit import detect_scope_drift, parse_file_scope, scan_added_lines, scan_diff_risks, scan_extra_rules
+from env_paths import resolve_forbidden_identity_terms, resolve_process_task_root, resolve_review_settings, resolve_workspaces_roots
+from findings import (
+    detect_ui_files,
+    first_content_line,
+    mask_obj,
+    mask_secrets,
+    parse_findings,
+    recurring_categories,
+    validate_findings,
+)
 from gitlab_cdp import GitLabClient, validate_markdown_draft_file
 from repo_resolver import (
     detect_repo_stack,
@@ -923,6 +934,363 @@ class TestV220Enhancements(unittest.TestCase):
             self.assertEqual([h["file"] for h in p_hints], ["bad.tsx"])
         finally:
             shutil.rmtree(tmp_repo, ignore_errors=True)
+
+
+class TestV23ReviewLifecycleAndGuards(unittest.TestCase):
+    def test_canonical_findings_validation_lifecycle_and_channel_sync(self):
+        # 1. Soft cap warning on >5 Must Fix without justification, cleared when justification present
+        items = "\n".join(
+            f"## F{i} [Must Fix] [dev-bug] [other] Issue {i} — fails\n"
+            f"- Location: `src/a.ts:{i}`\n- Scenario: crashes on null\n- Fix: add null guard\n- Status: open\n"
+            for i in range(1, 7)
+        )
+        base_doc = (
+            "# Findings — MR !10 Round 1\n"
+            "Verdict: REQUEST CHANGES\n"
+            "SHA: a1b2c3d\n"
+            "Language: en\n"
+            "Runtime: N/A\n\n"
+            "## Verification\n"
+            "- Ran & passed: lint\n- Ran & failed: none\n- Not run: integration_db (no local db)\n\n"
+        )
+        errs, warns = validate_findings(parse_findings(base_doc + items), must_fix_soft_cap=5)
+        self.assertEqual(errs, [])
+        self.assertTrue(any("soft cap" in w.lower() for w in warns))
+
+        justified = base_doc.replace("Runtime: N/A", "Runtime: N/A\nMust Fix justification: all 6 crash checkout") + items
+        errs2, warns2 = validate_findings(parse_findings(justified), must_fix_soft_cap=5)
+        self.assertEqual(errs2, [])
+        self.assertFalse(any("soft cap" in w.lower() for w in warns2))
+
+        # 2. spec-gap rejected under Must Fix / Should Fix
+        bad_spec = (
+            "# Findings — MR !10 Round 1\nVerdict: REQUEST CHANGES\nSHA: a1b2c3d\nRuntime: N/A\n\n"
+            "## Verification\n- Ran & passed: lint\n- Ran & failed: none\n- Not run: none\n\n"
+            "## F1 [Must Fix] [spec-gap] [other] Missing unrequested modal\n"
+            "- Location: `src/m.ts:1`\n- Scenario: omitted in Figma\n- Fix: add modal\n- Status: open\n"
+        )
+        errs_spec, _ = validate_findings(parse_findings(bad_spec))
+        self.assertTrue(any("spec-gap" in e.lower() for e in errs_spec))
+
+        # 3. Carry-forward Not run blocks APPROVED unless waived; open Should Fix blocks APPROVED; deferred requires APPROVED WITH FOLLOW-UPS
+        prev_doc = parse_findings(
+            "# Findings — MR !10 Round 1\nVerdict: REQUEST CHANGES\nSHA: a1b2c3d\nRuntime: N/A\n\n"
+            "## Verification\n- Ran & passed: lint\n- Ran & failed: none\n- Not run: e2e (CI down)\n\n"
+            "## F1 [Must Fix] [dev-bug] [other] Crash\n- Location: `a.ts:1`\n- Scenario: crash\n- Fix: guard\n- Status: open\n"
+            "## F2 [Should Fix] [dev-bug] [other] Leak\n- Location: `b.ts:2`\n- Scenario: leak\n- Fix: cleanup\n- Status: open\n"
+        )
+        cur_blocked = parse_findings(
+            "# Findings — MR !10 Round 2\nVerdict: APPROVED\nSHA: b2c3d4e\nRuntime: N/A\n\n"
+            "## Verification\n- Ran & passed: lint\n- Ran & failed: none\n- Not run: e2e (CI down)\n\n"
+            "## F1 [Must Fix] [dev-bug] [other] Crash\n- Location: `a.ts:1`\n- Scenario: crash\n- Fix: guard\n- Status: resolved\n"
+            "## F2 [Should Fix] [dev-bug] [other] Leak\n- Location: `b.ts:2`\n- Scenario: leak\n- Fix: cleanup\n- Status: open\n"
+        )
+        errs_cf, _ = validate_findings(cur_blocked, prev_doc=prev_doc)
+        self.assertTrue(any("should fix" in e.lower() for e in errs_cf))
+        self.assertTrue(any("not run" in e.lower() for e in errs_cf))
+
+        cur_deferred_bad_verdict = parse_findings(
+            "# Findings — MR !10 Round 2\nVerdict: APPROVED\nSHA: b2c3d4e\nRuntime: N/A\n\n"
+            "## Verification\n- Ran & passed: lint\n- Ran & failed: none\n- Not run: e2e (CI down; waived by Lead)\n\n"
+            "## F1 [Must Fix] [dev-bug] [other] Crash\n- Location: `a.ts:1`\n- Scenario: crash\n- Fix: guard\n- Status: resolved\n"
+            "## F2 [Should Fix] [dev-bug] [other] Leak\n- Location: `b.ts:2`\n- Scenario: leak\n- Fix: cleanup\n- Status: deferred (TICKET-99, dev1)\n"
+        )
+        errs_def, _ = validate_findings(cur_deferred_bad_verdict, prev_doc=prev_doc)
+        self.assertTrue(any("APPROVED WITH FOLLOW-UPS" in e for e in errs_def))
+
+        cur_ok = parse_findings(cur_deferred_bad_verdict and (
+            "# Findings — MR !10 Round 2\nVerdict: APPROVED WITH FOLLOW-UPS\nSHA: b2c3d4e\nRuntime: N/A\n\n"
+            "## Verification\n- Ran & passed: lint\n- Ran & failed: none\n- Not run: e2e (CI down; waived by Lead)\n\n"
+            "## F1 [Must Fix] [dev-bug] [other] Crash\n- Location: `a.ts:1`\n- Scenario: crash\n- Fix: guard\n- Status: resolved\n"
+            "## F2 [Should Fix] [dev-bug] [other] Leak\n- Location: `b.ts:2`\n- Scenario: leak\n- Fix: cleanup\n- Status: deferred (TICKET-99, dev1)\n"
+        ))
+        errs_ok, _ = validate_findings(cur_ok, prev_doc=prev_doc)
+        self.assertEqual(errs_ok, [])
+
+        # 4. Channel sync: ClickUp draft missing open Must Fix ID, citing unknown ID, or burying Runtime: NOT VERIFIED
+        tmp = Path(tempfile.mkdtemp(prefix="cr-f-sync-"))
+        try:
+            c_dir = tmp / "tasks" / "86eq7k2m9" / "evidence" / "changelog"
+            c_dir.mkdir(parents=True)
+            f_path = c_dir / "mr10_r1.findings.md"
+            f_path.write_text(
+                "# Findings — MR !10 Round 1\nVerdict: REQUEST CHANGES\nSHA: a1b2c3d\nRuntime: N/A\n\n"
+                "## Verification\n- Ran & passed: lint\n- Ran & failed: none\n- Not run: none\n\n"
+                "## F1 [Must Fix] [dev-bug] [other] Missing check\n- Location: `a.ts:1`\n- Scenario: breaks\n- Fix: fix it\n- Status: open\n",
+                encoding="utf-8",
+            )
+            missing_id_draft = c_dir / "cu_missing.md"
+            missing_id_draft.write_text(
+                "@dev1\n\nVerdict: REQUEST CHANGES\n\nPull Request:\n- https://gitlab.example.com/org/r/-/merge_requests/10\n\n"
+                "Scope:\n- Feature X\n\nReview focus:\n- Fix F99 please.\n",
+                encoding="utf-8",
+            )
+            ok_m, errs_m = validate_clickup_draft(
+                missing_id_draft, target_status="internal reviewed/merged", findings_file=f_path
+            )
+            self.assertFalse(ok_m)
+            self.assertTrue(any("F1" in e for e in errs_m))
+            self.assertTrue(any("F99" in e for e in errs_m))
+
+            # Runtime: NOT VERIFIED must be near top on APPROVED
+            f_app = c_dir / "mr10_r2.findings.md"
+            f_app.write_text(
+                "# Findings — MR !10 Round 2\nVerdict: APPROVED\nSHA: b2c3d4e\nRuntime: NOT VERIFIED (check mobile 375px)\n\n"
+                "## Verification\n- Ran & passed: lint\n- Ran & failed: none\n- Not run: none\n",
+                encoding="utf-8",
+            )
+            buried_rt = c_dir / "cu_buried.md"
+            buried_rt.write_text(
+                "@dev1\n\nVerdict: APPROVED\nWorkflow status: INTERNAL REVIEWED/MERGED\n\n"
+                "Pull Request:\n- https://gitlab.example.com/org/r/-/merge_requests/10\n\n"
+                "Scope:\n- Feature X\n\nReview focus:\n- Runtime: NOT VERIFIED (check mobile 375px)\n",
+                encoding="utf-8",
+            )
+            ok_b, errs_b = validate_clickup_draft(
+                buried_rt, target_status="internal reviewed/merged", findings_file=f_app
+            )
+            self.assertFalse(ok_b)
+            self.assertTrue(any("not verified" in e.lower() for e in errs_b))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_verdict_first_clickup_draft_length_budget_and_dedup(self):
+        cfg = {
+            "clickup": {
+                "member_salutations": {
+                    "default_call": "em",
+                    "default_self": "anh",
+                    "members": {"1": {"name": "Dev One", "email": "dev1@example.com", "call": "em", "self": "anh"}},
+                }
+            }
+        }
+        tmp = Path(tempfile.mkdtemp(prefix="cr-dedup-"))
+        try:
+            t_dir = tmp / "tasks" / "86eq7k2m9"
+            c_dir = t_dir / "evidence" / "changelog"
+            c_dir.mkdir(parents=True)
+            (t_dir / "raw_data_clickup.json").write_text(
+                '{"status": "internal code review/merge", "assignee": "Dev One (dev1)"}',
+                encoding="utf-8",
+            )
+            f_path = c_dir / "mr55_r1.findings.md"
+            f_path.write_text(
+                "# Findings — MR !55 Round 1\nVerdict: REQUEST CHANGES\nSHA: abcdef1\nLanguage: vi\nRuntime: NOT VERIFIED (check modal)\n\n"
+                "## Verification\n- Ran & passed: lint, unit\n- Ran & failed: none\n- Not run: none\n\n"
+                "## F1 [Must Fix] [dev-bug] [escaping-injection] Unescaped title\n"
+                "- Location: `src/card.tsx:12`\n- Scenario: XSS on quote\n- Fix: escape output\n- Status: open\n",
+                encoding="utf-8",
+            )
+            with patch("clickup_bridge.find_task_dir", return_value=t_dir), patch(
+                "clickup_bridge.load_task_sync_config", return_value=cfg
+            ):
+                draft = scaffold_changelog_draft(
+                    "86eq7k2m9",
+                    kind="review-status",
+                    iid=55,
+                    mr_url="https://gitlab.example.com/org/repo/-/merge_requests/55",
+                    source_branch="feat/card",
+                    target_branch="main",
+                    short_sha="abcdef1",
+                    findings_file=f_path,
+                    note_url="https://gitlab.example.com/org/repo/-/merge_requests/55#note_900",
+                    overwrite=True,
+                )
+            txt = draft.read_text(encoding="utf-8")
+            self.assertEqual(first_content_line(txt), "Verdict: REQUEST CHANGES")
+            self.assertIn("https://gitlab.example.com/org/repo/-/merge_requests/55#note_900", txt)
+            self.assertIn("[F1] Must Fix", txt)
+
+            warns: list[str] = []
+            ok, errs = validate_clickup_draft(
+                draft, target_status="internal reviewed/merged", findings_file=f_path, warnings_out=warns
+            )
+            self.assertTrue(ok, f"Unexpected errors: {errs}")
+            self.assertEqual(warns, [])
+
+            with patch.dict(os.environ, {"CR_CLICKUP_MAX_LINES": "5"}):
+                warns_over: list[str] = []
+                ok2, _ = validate_clickup_draft(
+                    draft, target_status="internal reviewed/merged", findings_file=f_path, warnings_out=warns_over
+                )
+                self.assertTrue(ok2)
+                self.assertTrue(any("budget 5" in w for w in warns_over))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_gitlab_verify_merge_checks_parent_chain_and_source_branch(self):
+        parsed = parse_pr_url("https://gitlab.example.com/org/repo/-/merge_requests/88")
+        assert parsed is not None
+        client = GitLabClient(parsed)
+        client.token = "dummy-test-token"
+
+        @contextmanager
+        def noop_session():
+            yield client
+
+        def run_case(parent_ids, branch_status):
+            def fake_batch(_calls):
+                return [
+                    (
+                        200,
+                        {
+                            "iid": 88,
+                            "web_url": parsed.web_url,
+                            "state": "merged",
+                            "source_branch": "feat/m",
+                            "target_branch": "main",
+                            "sha": "1111aaaa2222bbbb",
+                            "merge_commit_sha": "9999ffff0000eeee",
+                            "author": {"username": "dev1"},
+                        },
+                    ),
+                    (200, []),
+                    (200, {"approved": True, "approved_by": []}),
+                ]
+
+            def fake_request(_method, api_path, _payload=None):
+                if "/repository/commits/" in api_path:
+                    return 200, {"id": "9999ffff0000eeee", "parent_ids": parent_ids}
+                if "/repository/branches/" in api_path:
+                    return branch_status, {"name": "feat/m"} if branch_status == 200 else {"message": "404"}
+                raise AssertionError(f"Unexpected path: {api_path}")
+
+            client.session = noop_session  # type: ignore[method-assign]
+            client.request_api_batch = fake_batch  # type: ignore[method-assign]
+            client.request_api = fake_request  # type: ignore[method-assign]
+            return client.verify_merge(expect_sha="1111aaaa", require_source_branch=True)
+
+        ok_res = run_case(["0000base", "1111aaaa2222bbbb"], 200)
+        self.assertTrue(ok_res["ok"])
+        self.assertTrue(ok_res["sha_verified"])
+        self.assertTrue(ok_res["source_branch_still_exists"])
+
+        bad_sha = run_case(["0000base", "deadbeefdeadbeef"], 200)
+        self.assertFalse(bad_sha["ok"])
+        self.assertFalse(bad_sha["sha_verified"])
+
+        deleted_br = run_case(["0000base", "1111aaaa2222bbbb"], 404)
+        self.assertFalse(deleted_br["ok"])
+        self.assertFalse(deleted_br["source_branch_still_exists"])
+
+    def test_generic_diff_risk_extra_rules_and_scope_drift(self):
+        cfg = {
+            "generated_artifact_patterns": ["apps/web/dev-env.d.ts"],
+            "production_origins": ["https://shop.example.com"],
+            "risk_rule_packs": [
+                {
+                    "id": "UNESCAPED_TPL",
+                    "path_glob": ["*.tpl"],
+                    "pattern": r"\{\{\s*meta\.[a-z_]+\s*\}\}(?!.*\|escape)",
+                    "message": "Unescaped template variable.",
+                    "severity": "WARN",
+                }
+            ],
+        }
+        added = {
+            "apps/web/dev-env.d.ts": [(3, "import './.dev/routes';")],
+            "src/banner.tpl": [
+                (5, '<a href="#">Placeholder</a>'),
+                (6, "<p>Lorem ipsum dolor sit amet</p>"),
+                (7, "<span>{{ meta.subtitle }}</span>"),
+                (8, "<span>{{ meta.title|escape }}</span>"),
+                (9, "// TODO: replace mock"),
+                (10, 'const url = "https://shop.example.com/cart";'),
+            ],
+            "src/clean.ts": [(1, 'const url = "https://cdn.other.example/img.png";')],
+        }
+        hits = scan_extra_rules(added, settings=cfg)
+        rules = {h["rule"] for h in hits}
+        self.assertIn("GENERATED_ARTIFACT_COMMITTED", rules)
+        self.assertIn("DEAD_LINK_PLACEHOLDER", rules)
+        self.assertIn("LOREM_OR_FAKE_DATA", rules)
+        self.assertIn("UNESCAPED_TPL", rules)
+        self.assertIn("TODO_IN_DIFF", rules)
+        self.assertIn("HARDCODED_ENV_ORIGIN", rules)
+        # Negative checks: line 8 has |escape, clean.ts is not in production_origins
+        tpl_lines = [h["line"] for h in hits if h["rule"] == "UNESCAPED_TPL"]
+        self.assertEqual(tpl_lines, [7])
+        self.assertFalse(any(h["file"] == "src/clean.ts" for h in hits))
+
+        spec_md = "# Task\n\n## File Scope\n- `src/cart/`\n- `tests/cart.test.ts`\n\n## Acceptance\n- `src/unrelated.ts`\n"
+        scope = parse_file_scope(spec_md)
+        self.assertEqual(scope, ["src/cart/", "tests/cart.test.ts"])
+        drift = detect_scope_drift(["src/cart/a.ts", "tests/cart.test.ts", "src/auth/login.ts"], scope)
+        self.assertEqual(drift, ["src/auth/login.ts"])
+
+    def test_secret_masking_and_probe_receipt_redaction(self):
+        fake_gl = "glpat-" + "AbCdEf1234567890XyZw"
+        fake_gh = "ghp_" + "Z1Y2X3W4V5U6T7S8R9Q0P1O2N3M4L5"
+        sample = f"token={fake_gl} Authorization: Bearer {fake_gh} client_secret=super_secret_value_99"
+        masked = mask_secrets(sample)
+        self.assertNotIn(fake_gl, masked)
+        self.assertNotIn(fake_gh, masked)
+        self.assertNotIn("super_secret_value_99", masked)
+
+        tmp_repo = Path(tempfile.mkdtemp(prefix="cr-mask-"))
+        try:
+            subprocess.run(["git", "init", "-b", "main"], cwd=tmp_repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "qa.test@example.com"], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "config", "user.name", "QA Tester"], cwd=tmp_repo, check=True)
+            (tmp_repo / "a.txt").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_repo, check=True, capture_output=True)
+            subprocess.run(["git", "checkout", "-b", "feat/x"], cwd=tmp_repo, check=True, capture_output=True)
+            (tmp_repo / "a.txt").write_text("changed\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "feat"], cwd=tmp_repo, check=True, capture_output=True)
+            head_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=tmp_repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            receipt_file = tmp_repo / "probe_receipt.json"
+            receipt = run_worktree_verification(
+                repo_dir=tmp_repo,
+                head_sha=head_sha,
+                base_ref="main",
+                iid=12,
+                explicit_cmds=[f"echo 'auth failed with {fake_gl}' >&2; exit 1"],
+                receipt_path=receipt_file,
+            )
+            self.assertFalse(receipt["overall_pass"])
+            saved = receipt_file.read_text(encoding="utf-8")
+            self.assertNotIn(fake_gl, saved)
+            self.assertIn("***", saved)
+        finally:
+            shutil.rmtree(tmp_repo, ignore_errors=True)
+
+    def test_recurring_categories_and_ui_detection(self):
+        tmp = Path(tempfile.mkdtemp(prefix="cr-rec-"))
+        try:
+            t_root = tmp / "tasks"
+            for idx, tid in enumerate(("T1", "T2", "T3"), start=1):
+                c_dir = t_root / tid / "evidence" / "changelog"
+                c_dir.mkdir(parents=True)
+                p = c_dir / f"mr{idx}_r1.findings.md"
+                cat = "escaping-injection" if idx in (1, 2) else "a11y"
+                p.write_text(
+                    f"# Findings — MR !{idx} Round 1\nVerdict: REQUEST CHANGES\nSHA: abc1234\nRuntime: N/A\n\n"
+                    f"## Verification\n- Ran & passed: lint\n- Ran & failed: none\n- Not run: none\n\n"
+                    f"## F1 [Must Fix] [dev-bug] [{cat}] Issue {idx}\n"
+                    f"- Location: `src/x.ts:1`\n- Scenario: bad\n- Fix: fix\n- Status: open\n",
+                    encoding="utf-8",
+                )
+            # Mark T3 file stale (older than window)
+            stale = t_root / "T3" / "evidence" / "changelog" / "mr3_r1.findings.md"
+            old_ts = (datetime.now() - timedelta(days=30)).timestamp()
+            os.utime(stale, (old_ts, old_ts))
+
+            rec = recurring_categories([t_root], window_days=14, threshold=2)
+            self.assertIn("escaping-injection", rec)
+            self.assertEqual(len(rec["escaping-injection"]), 2)
+            self.assertNotIn("a11y", rec)
+
+            self.assertEqual(detect_ui_files(["src/Button.tsx", "api/order.ts"], ["*.tsx"]), ["src/Button.tsx"])
+            with patch("env_paths.load_local_config", return_value={"review": {"ui_path_patterns": []}}):
+                settings = resolve_review_settings()
+                self.assertTrue(len(settings["ui_path_patterns"]) > 5)  # type: ignore[arg-type]
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

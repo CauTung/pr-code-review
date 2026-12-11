@@ -227,6 +227,60 @@ def resolve_forbidden_identity_terms() -> List[str]:
     return out
 
 
+DEFAULT_UI_PATH_PATTERNS: List[str] = [
+    "*.css", "*.scss", "*.sass", "*.less", "*.html", "*.htm", "*.vue", "*.svelte",
+    "*.jsx", "*.tsx", "*.liquid", "*.twig", "*.blade.php", "*.erb", "*.hbs", "*.njk",
+    "*.phtml", "*.astro", "*/templates/*", "*/components/*", "*/views/*",
+]
+
+REVIEW_SETTING_DEFAULTS: Dict[str, object] = {
+    "comment_language": "",
+    "clickup_max_lines": 15,
+    "must_fix_soft_cap": 5,
+    "recurring_window_days": 14,
+    "recurring_threshold": 2,
+    "ui_path_patterns": DEFAULT_UI_PATH_PATTERNS,
+    "generated_artifact_patterns": [],
+    "production_origins": [],
+    "risk_rule_packs": [],
+}
+
+
+def resolve_review_settings() -> Dict[str, object]:
+    """
+    Merge reviewer policy knobs from `config/local.json` (key `review`) over generic defaults.
+    Env overrides: `CR_COMMENT_LANGUAGE`, `CR_CLICKUP_MAX_LINES`, `CR_MUST_FIX_SOFT_CAP`.
+    """
+    out: Dict[str, object] = {k: (list(v) if isinstance(v, list) else v) for k, v in REVIEW_SETTING_DEFAULTS.items()}
+    cfg = load_local_config()
+    review_cfg = cfg.get("review") if isinstance(cfg.get("review"), dict) else {}
+    for key, default in REVIEW_SETTING_DEFAULTS.items():
+        if key in review_cfg:  # type: ignore[operator]
+            val = review_cfg[key]  # type: ignore[index]
+            if key == "ui_path_patterns" and isinstance(val, list) and not val:
+                continue
+            if isinstance(default, list) and isinstance(val, list):
+                out[key] = val
+            elif isinstance(default, int) and isinstance(val, (int, float)) and not isinstance(val, bool):
+                out[key] = int(val)
+            elif isinstance(default, str) and isinstance(val, str):
+                out[key] = val.strip()
+    for env_key, key in (
+        ("CR_COMMENT_LANGUAGE", "comment_language"),
+        ("CR_CLICKUP_MAX_LINES", "clickup_max_lines"),
+        ("CR_MUST_FIX_SOFT_CAP", "must_fix_soft_cap"),
+    ):
+        raw = (os.environ.get(env_key) or "").strip()
+        if not raw:
+            continue
+        if isinstance(REVIEW_SETTING_DEFAULTS[key], int):
+            if raw.isdigit():
+                out[key] = int(raw)
+        else:
+            out[key] = raw
+    return out
+
+
 def resolve_default_gitlab_origin(repo_dir: Optional[Path] = None) -> Optional[str]:
     """Infer default GitLab origin URL from env, local config, or current repo git remote."""
     env_url = (os.environ.get("CR_GITLAB_URL") or "").strip()

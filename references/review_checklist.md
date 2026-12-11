@@ -9,7 +9,7 @@ This reference adds **only** the Lead / Reviewer-specific lenses on top of `requ
 
 ## 1. Spec, Design vs SOW/SRS & Cross-Feature Sibling Audit
 - **Acceptance Criteria (ACs)**: Cross-check every requirement in `00_clickup_ticket.md` and project task/spec docs. Flag missing states, partial flows, or unapproved scope creep (YAGNI).
-- **Design vs SOW/SRS Divergence**: Compare UI mockups (Figma) against contract/SOW/SRS requirements. When a contractual capability is omitted from static designs, verify whether optional, backward-compatible configuration (defaulting to the visual design) is required to prevent breaking schema migrations or UAT rework later.
+- **Design vs SOW/SRS Divergence**: Compare UI mockups (Figma) against contract/SOW/SRS requirements. When a contractual capability is omitted from static designs or out-of-scope of the ticket, **detect and report** it under `Spec Gap / Follow-up` (tag `[spec-gap]`, recommending **(Recommended) separate ticket/CR**) rather than prescribing new features inside the current MR. Only review it inline if the user explicitly confirms, in which case the next round treats the added scope as fresh code (full read, not delta).
 - **Cross-Feature Sibling Audit (Against `origin/<target>`)**: Always inspect sibling modules, global token/layer stylesheets, shared event/API contracts, and parallel entrypoints already merged on `origin/<target>` to catch:
   - Stacking / z-index collisions with existing drawers, modals, or sticky headers.
   - Event payload or contract drift between producer and consumer modules.
@@ -37,24 +37,29 @@ Before approving, mentally simulate real user and runtime transitions instead of
 ## 4. Decision Trade-Off, Root-Cause & Pre-Release Protocol
 
 - **Decision Trade-Off Protocol (Architectural / Performance Forks)**: When an issue has two valid engineering paths (e.g., lazy-fetch vs pre-render impacting LCP/FCP, or schema refactor vs quick patch), **stop before drafting comments**, compare Option A vs Option B with measurable impact (LCP/bundle/DB load, breaking-schema risk, dev effort), and present a clear **`(Recommended)`** choice for the user to confirm.
-- **Root-Cause Attribution**: When recurring issues or spec friction appear, explicitly separate: *(a) Dev bug* vs *(b) Spec/Design/Blueprint contradiction* vs *(c) Missing project guardrail/linter* so fixes address the true root cause instead of blaming dev for upstream gaps.
-- **Operational Readiness, Idempotency & Test Adequacy**:
+- **Root-Cause Attribution & Recurring-Pattern Loop**: Every finding MUST carry one root-cause tag: `[dev-bug]` | `[spec-gap]` | `[guardrail-gap]`, plus a category from the shared taxonomy (`escaping-injection`, `authz-secrets`, `lifecycle-cleanup`, `a11y`, `hardcoded-placeholder`, `generated-artifact`, `scope-mixing`, `concurrency-transaction`, `timezone-locale`, `data-contract`, `performance`, `error-handling`, `test-adequacy`, `other`). When a category recurs across `>=2` distinct MRs in the same project within the window (`Recurring Cat`), draft 1 concise rule for `tasks/CONSTRAINTS.md` or the project's pre-PR checklist (user approves before writing) and tag automatable gaps `[guardrail-gap]`.
+- **Operational Readiness, Evidence Matrix & Test Adequacy**:
   - *Idempotency & Async Races*: Double-clicking submit/cart/checkout actions, replaying webhooks, or rapid tab/filter switching must not duplicate records or let stale responses overwrite newer state.
   - *Live Diagnostics & Safe Rollback*: Failures must be diagnosable from logs/error states without leaking secrets/PII, and schema/data changes must degrade gracefully if rolled back or missing Admin seeds.
+  - *3-Bucket Evidence Matrix & No Unverified Claims*: Every verdict MUST record `Ran & passed` / `Ran & failed (attributed: PR | baseline | env)` / `Not run (reason)`. Any "OK/verified" claim about logic or security MUST cite the method (test name, probe input, or full file read); otherwise state "not verified". Re-review MUST carry forward every `Not run` item — `APPROVED` is blocked while any prior `Not run` gate lacks an explicit waiver.
+  - *Adversarial Security Probes*: On security-sensitive surfaces (sanitizers, untrusted HTML/CSS rendering, AuthZ, money), attempt at least one adversarial bypass input before declaring the surface OK.
   - *Test Coverage & Authenticity Gate*: When the repository already has a test suite and the PR alters business logic or fixes a bug, verify regression/unit tests are added and existing assertions were not weakened. Inspect concurrency/race/pricing/authz test setup to ensure tests do not backdate timestamps, bypass guards, or over-mock away the real failure mode.
   - *Local Test DB & Target-Branch Baseline Attribution*: When the PR changes DB schemas/queries/APIs and a local test DB (e.g. `DATABASE_URL_TEST`) is available, run targeted integration tests against the **test DB only** (never dev/prod). If unrelated tests fail, cross-check `origin/<target>` before attributing failures to the PR.
 - **Pre-Release & Operational Notes Extraction**: Collect all non-blocking items required before QA or Go-Live (placeholder media/data to replace, required CMS/Admin/env configs, cutover toggles, post-merge preview checks) into `Pre-release / Deployment Notes` in the Approved comment and `Lưu ý cần theo dõi` on ClickUp.
 
 ---
 
-## Severity Classification & ET Escalation Rule
+## Severity Classification (Merge-Blocking Test) & ET Escalation Rule
+
+**Merge-Blocking Test:** A finding qualifies as `Must Fix` ONLY if it causes a **realistic user/data/security failure on a reachable path**, **violates an explicit AC**, or **fails a required quality gate**. Category alone (a11y, layout, editor lifecycle, docs) never auto-qualifies as `Must Fix`. Soft cap: **5 Must Fix items** (if exceeded, re-triage or add `Must Fix justification:`). Max **4 lines per finding**.
 
 | Category | Criteria | Action |
 | :--- | :--- | :--- |
-| **Must Fix** | Security/XSS/AuthZ flaw, broken business logic, infinite loop, crash/race condition, layout overflow/z-index collision, broken a11y/focus, missing AC, failing quality gate | **Blocks merge** (`Request Changes`) |
-| **Should Fix** | Listener/memory leak, N+1/$O(n^2)$ warning, schema/config drift, missing empty/null fallback, avoidable mobile payload waste | **Fix before merge** unless explicitly waived by Lead |
-| **Nice-to-fix** | Dead CSS/unused code, minor i18n extraction, subtle visual/contrast polish | **Non-blocking** |
+| **Must Fix** | Passes Merge-Blocking Test: reachable security/data/crash/race/logic failure, explicit AC violation, or failing quality gate (concrete failure scenario cited in 1 line) | **Blocks merge** (`REQUEST CHANGES`) |
+| **Should Fix** | Real quality/maintainability/performance/edge-case defect not immediately merge-blocking (memory/listener leak, N+1, drift, missing empty fallback, non-blocking a11y/polish) | **Fix before merge**, or mark `waived (reason, by whom)` / `deferred (ticket/link, owner)` |
+| **Spec Gap** | Requirement in SOW/BID omitted from design or ticket scope (`[spec-gap]`) | **Out-of-band** (`Spec Gap / Follow-up` section; recommend separate ticket/CR) |
+| **Nice-to-fix** | Dead code, minor i18n extraction, subtle visual polish | **Non-blocking** |
 
 ### Dev Bug vs Spec/Scope Gap (PM Budget Rule)
-- **Dev Bug / Regression** (logic bug, specificity override, missing escaping, missed AC already in ticket/spec): **0 extra ET** — resolved within original task estimate.
-- **Spec / Design / Contract Gap** (requirement present in SOW/BID but absent from UI design, or cross-task architecture extension): Consult user first; if adding dev budget, draft `comment_pm_et.md` citing **only** the spec/scope delta and **never** dev bug-fix effort.
+- **Dev Bug / Regression** (`[dev-bug]` — logic bug, specificity override, missing escaping, missed AC already in ticket/spec): **0 extra ET** — resolved within original task estimate.
+- **Spec / Design / Contract Gap** (`[spec-gap]` — requirement present in SOW/BID but absent from UI design, or cross-task architecture extension): Keep out of Must Fix/Should Fix; recommend separate ticket/CR first. Draft `comment_pm_et.md` ONLY after user approves adding scope/ET, citing **only** the spec/scope delta and **never** dev bug-fix effort.

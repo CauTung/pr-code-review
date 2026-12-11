@@ -5,5 +5,16 @@
   "credentials_dir": "",
   "default_gitlab_url": "",
   "chrome_source_profile": "",
-  "forbidden_identity_terms": []
+  "forbidden_identity_terms": [],
+  "review": {
+    "comment_language": "",
+    "clickup_max_lines": 15,
+    "must_fix_soft_cap": 5,
+    "recurring_window_days": 14,
+    "recurring_threshold": 2,
+    "ui_path_patterns": [],
+    "generated_artifact_patterns": [],
+    "production_origins": [],
+    "risk_rule_packs": []
+  }
 }

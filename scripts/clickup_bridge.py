@@ -21,8 +21,21 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from env_paths import (
     load_task_sync_config,
+    resolve_review_settings,
     resolve_task_sync_root,
     resolve_workspaces_roots,
+)
+from findings import (
+    check_channel_draft,
+    clickup_length_warning,
+    format_verification_block,
+    latest_prior_findings,
+    load_findings,
+    mask_secrets,
+    render_clickup_focus_lines,
+    render_gitlab_markdown,
+    scaffold_findings_file,
+    validate_findings,
 )
 
 PRE_DEV_STATUSES = {
@@ -121,7 +134,7 @@ def sync_clickup_task(task_id: str, update_only: bool = True) -> Dict[str, Any]:
     return {
         "ran": True,
         "returncode": proc.returncode,
-        "output": (proc.stdout + "\n" + proc.stderr).strip()[-1200:],
+        "output": mask_secrets((proc.stdout + "\n" + proc.stderr).strip()[-1200:]),
     }
 
 
@@ -363,10 +376,15 @@ def scaffold_changelog_draft(
     pm_query: str = "",
     extra_hours: str = "",
     overwrite: bool = False,
+    findings_file: Optional[Path] = None,
+    note_url: str = "",
+    runtime_note: str = "",
+    language: str = "",
+    verdict: str = "",
 ) -> Path:
     """
     Create an optional standardized Markdown draft inside `<task_dir>/evidence/changelog/`.
-    Kinds: `review` | `review-status` | `re-review` | `approved` | `merged` | `pm-et`
+    Kinds: `findings` | `review` | `review-status` | `re-review` | `approved` | `merged` | `pm-et`
     """
     snapshot = inspect_clickup_task(task_id, repo_dir=repo_dir, do_sync=not bool(find_task_dir(task_id, repo_dir)))
     if not snapshot["changelog_dir"]:
@@ -377,53 +395,85 @@ def scaffold_changelog_draft(
     c_dir.mkdir(parents=True, exist_ok=True)
     mr_tag = f"mr{iid}" if iid else "pr"
 
+    review_cfg = resolve_review_settings()
+    resolved_lang = (language or str(review_cfg.get("comment_language") or "")).strip() or "vi"
+
+    if kind == "findings":
+        r_num = max(1, round_num)
+        prev_doc = None
+        if iid and r_num > 1:
+            prev_p = latest_prior_findings(c_dir, iid, before_round=r_num)
+            if prev_p:
+                prev_doc = load_findings(prev_p)
+        return scaffold_findings_file(
+            c_dir,
+            iid=iid or 0,
+            round_num=r_num,
+            short_sha=short_sha or "HEAD",
+            prev_doc=prev_doc,
+            language=resolved_lang,
+            overwrite=overwrite,
+        )
+
+    doc: Optional[Dict[str, Any]] = load_findings(findings_file) if findings_file else None
+
     dev_sal = snapshot["dev_salutation"]
     dev_call = dev_sal["call"]
 
     if kind == "review":
         out_path = c_dir / f"{mr_tag}_review.md"
-        content = (
-            "### Verdict: Request Changes\n\n"
-            f"Automated checks on `{short_sha or 'HEAD'}` ({checks_summary or 'quality gate + merge check'}) PASS, "
-            "please address the items below before merging:\n\n"
-            "---\n\n"
-            "### 1. Must Fix\n\n"
-            "- **Issue title** (`path/to/file:line`)\n"
-            "  - Root cause & concrete failure scenario.\n"
-            "  - **Fix**: Specific fix direction.\n\n"
-            "### 2. Nice-to-fix *(optional, non-blocking)*\n\n"
-            "- `path/to/file:line`: Optional polish note.\n"
-        )
+        if doc is not None:
+            content = render_gitlab_markdown(doc, target_branch=target_branch, round_num=1)
+        else:
+            content = (
+                "### Verdict: REQUEST CHANGES\n\n"
+                "## Verification\n"
+                f"- Ran & passed: {checks_summary or 'quality gate, merge check'}\n"
+                "- Ran & failed: none\n"
+                "- Not run: none\n\n"
+                "### 1. Must Fix\n\n"
+                "- **[F1] Issue title — impact** (`path/to/file:line`)\n"
+                "  - Root cause & concrete failure scenario.\n"
+                "  - **Fix**: Specific fix direction.\n\n"
+                "### 2. Should Fix *(omit if none)*\n\n"
+                "- **[F2] Issue title** (`path/to/file:line`)\n"
+                "  - Why needed & fix direction.\n\n"
+                "### 3. Spec Gap / Follow-up *(recommend separate ticket/CR — omit if none)*\n\n"
+                "- Spec delta description.\n\n"
+                "### 4. Nice-to-fix *(non-blocking — omit if none)*\n\n"
+                "- `path/to/file:line`: Optional polish note.\n"
+            )
     elif kind == "review-status":
         if snapshot["is_mr_dedicate"]:
             raise RuntimeError(
                 f"Task {task_id} is an MR Dedicate project ([JiraMR]) — ClickUp internal status draft is forbidden by policy."
             )
         out_path = c_dir / f"{mr_tag}_review_status.md"
+        v_str = (doc.get("verdict") if doc else "") or verdict or "REQUEST CHANGES"
         br_note = (
             f" (branch `{source_branch}` -> `{target_branch}`, commit `{short_sha or 'HEAD'}`, đã review — Request Changes, chưa merge)"
             if source_branch and target_branch
             else f" (commit `{short_sha or 'HEAD'}`, đã review — Request Changes, chưa merge)"
         )
         s_bullets = "\n".join(f"- {s}" for s in (scope_lines or ["Review PR theo Acceptance Criteria và quality gates."]))
-        f_bullets = "\n".join(
-            f"- {f}"
-            for f in (
-                focus_lines
-                or [
-                    f"Automated checks ({checks_summary or 'lint/typecheck/tests'}) PASS; cần xử lý các điểm dưới đây trước khi merge:",
-                    "**Must Fix**: mô tả lỗi và hướng sửa.",
-                    "**Should Fix**: mô tả điểm cần bổ sung.",
-                    f"{dev_call.capitalize()} cập nhật xong đẩy commit mới rồi báo lại để re-review và merge nhé.",
-                ]
-            )
-        )
+        if doc is not None and not focus_lines:
+            f_list = render_clickup_focus_lines(doc, note_url=note_url)
+            f_list.append(f"{dev_call.capitalize()} cập nhật xong đẩy commit mới rồi báo lại để re-review nhé.")
+        else:
+            f_list = focus_lines or [
+                f"Automated checks ({checks_summary or 'lint/typecheck/tests'}) PASS; cần xử lý các điểm dưới đây trước khi merge:",
+                "**Must Fix**: mô tả lỗi và hướng sửa.",
+                "**Should Fix**: mô tả điểm cần bổ sung.",
+                f"{dev_call.capitalize()} cập nhật xong đẩy commit mới rồi báo lại để re-review và merge nhé.",
+            ]
+        f_bullets = "\n".join(f"- {f}" for f in f_list)
         extra_block = ""
         if notes_lines:
             extra_block = "\n\nLưu ý cần theo dõi:\n" + "\n".join(f"- {n}" for n in notes_lines)
         content = (
             f"{dev_sal['handle']}\n\n"
-            "Status update: INTERNAL REVIEWED/MERGED\n\n"
+            f"Verdict: {v_str}\n"
+            "Workflow status: INTERNAL REVIEWED/MERGED\n\n"
             "Pull Request:\n"
             f"- {mr_url}{br_note}\n\n"
             "Scope:\n"
@@ -434,55 +484,84 @@ def scaffold_changelog_draft(
     elif kind == "re-review":
         r_num = max(2, round_num)
         out_path = c_dir / f"{mr_tag}_review_r{r_num}.md"
-        content = (
-            f"### Round {r_num} Review (`{short_sha or 'HEAD'}`) — Request Changes\n\n"
-            f"Prior round items are resolved and automated checks ({checks_summary or 'quality gate + merge check'}) PASS.\n\n"
-            "Remaining items before merge:\n\n"
-            "#### Must Fix\n\n"
-            "- **Issue title** (`path/to/file:line`)\n"
-            "  - Root cause & failure scenario.\n"
-            "  - **Fix**: Specific fix direction.\n"
-        )
+        if doc is not None:
+            content = render_gitlab_markdown(doc, target_branch=target_branch, round_num=r_num)
+        else:
+            content = (
+                f"### Verdict: REQUEST CHANGES (Round {r_num}, `{short_sha or 'HEAD'}`)\n\n"
+                "## Verification\n"
+                f"- Ran & passed: {checks_summary or 'quality gate, merge check'}\n"
+                "- Ran & failed: none\n"
+                "- Not run: none\n\n"
+                "### Prior Findings Status\n"
+                "- [F1] Prior item — `resolved`\n\n"
+                "### Remaining Must Fix\n\n"
+                "- **[F2] Issue title** (`path/to/file:line`)\n"
+                "  - Root cause & failure scenario.\n"
+                "  - **Fix**: Specific fix direction.\n"
+            )
     elif kind == "approved":
         out_path = c_dir / f"{mr_tag}_approved.md"
-        resolved_bullets = "\n".join(f"- {s}" for s in (scope_lines or ["All review items verified and resolved."]))
-        notes_block = ""
-        if notes_lines:
-            notes_block = "\n\n**Pre-release / Deployment Notes:**\n" + "\n".join(f"- {n}" for n in notes_lines)
-        content = (
-            "### Verdict: APPROVED — Ready to Merge\n\n"
-            f"Verified `{short_sha or 'HEAD'}`:\n"
-            f"{resolved_bullets}\n"
-            f"- Automated checks ({checks_summary or 'quality gate'}) and merge into `{target_branch or 'target'}` PASS.{notes_block}\n"
-        )
+        if doc is not None:
+            content = render_gitlab_markdown(doc, target_branch=target_branch, round_num=round_num)
+        else:
+            v_str = verdict or "APPROVED"
+            rt_str = runtime_note or "N/A"
+            resolved_bullets = "\n".join(f"- {s}" for s in (scope_lines or ["All review items verified and resolved."]))
+            notes_block = ""
+            if notes_lines:
+                notes_block = "\n\n**Pre-release / Deployment Notes:**\n" + "\n".join(f"- {n}" for n in notes_lines)
+            content = (
+                f"### Verdict: {v_str}\n"
+                f"Runtime: {rt_str}\n\n"
+                "## Verification\n"
+                f"- Ran & passed: {checks_summary or 'quality gate, merge check'}\n"
+                "- Ran & failed: none\n"
+                "- Not run: none\n\n"
+                f"Verified `{short_sha or 'HEAD'}`:\n"
+                f"{resolved_bullets}\n"
+                f"- Automated checks ({checks_summary or 'quality gate'}) and merge into `{target_branch or 'target'}` PASS.{notes_block}\n"
+            )
     elif kind == "merged":
         if snapshot["is_mr_dedicate"]:
             raise RuntimeError(
                 f"Task {task_id} is an MR Dedicate project ([JiraMR]) — ClickUp `internal_reviewed_merged.md` is forbidden by policy."
             )
         out_path = c_dir / "internal_reviewed_merged.md"
+        v_str = (doc.get("verdict") if doc else "") or verdict or "APPROVED"
+        rt_str = (doc.get("runtime") if doc else "") or runtime_note or "N/A"
         br_note = (
             f" (branch `{source_branch}` -> `{target_branch}`, commit `{short_sha}`, merged without deleting source branch)"
             if source_branch and target_branch
             else " (merged without deleting source branch)"
         )
         s_bullets = "\n".join(f"- {s}" for s in (scope_lines or ["Delivered feature scope and addressed all code review items."]))
-        f_bullets = "\n".join(
-            f"- {f}"
-            for f in (
-                focus_lines
-                or [
-                    f"Automated quality checks ({checks_summary or 'lint/build/tests'}) PASS (0 errors); approved and merged into `{target_branch or 'target'}`.",
-                    f"{dev_call.capitalize()} kiểm tra lại trên môi trường preview/staging rồi chuyển `ready for test` bàn giao QA kèm evidence nhé.",
-                ]
+        if doc is not None and not focus_lines:
+            f_list = [l for l in render_clickup_focus_lines(doc, note_url=note_url) if not l.startswith("Runtime:")]
+            f_list.append(
+                f"Automated quality checks ({checks_summary or 'lint/build/tests'}) PASS; merged into `{target_branch or 'target'}`."
             )
-        )
+        else:
+            f_list = focus_lines or [
+                f"Automated quality checks ({checks_summary or 'lint/build/tests'}) PASS (0 errors); approved and merged into `{target_branch or 'target'}`.",
+                f"{dev_call.capitalize()} kiểm tra lại trên môi trường preview/staging rồi chuyển `ready for test` bàn giao QA kèm evidence nhé.",
+            ]
+        f_bullets = "\n".join(f"- {f}" for f in f_list)
+        extra_notes = list(notes_lines or [])
+        if doc is not None:
+            for f in doc.get("findings") or []:
+                if f["status"] == "deferred":
+                    line = f"[{f['id']}] {f['title']} — {f['status_raw']}"
+                    if line not in extra_notes:
+                        extra_notes.append(line)
         extra_block = ""
-        if notes_lines:
-            extra_block = "\n\nLưu ý cần theo dõi:\n" + "\n".join(f"- {n}" for n in notes_lines)
+        if extra_notes:
+            extra_block = "\n\nLưu ý cần theo dõi:\n" + "\n".join(f"- {n}" for n in extra_notes)
         content = (
             f"{dev_sal['handle']}\n\n"
-            "Status update: INTERNAL REVIEWED/MERGED\n\n"
+            f"Verdict: {v_str}\n"
+            f"Runtime: {rt_str}\n"
+            "Workflow status: INTERNAL REVIEWED/MERGED\n\n"
             "Pull Request:\n"
             f"- {mr_url}{br_note}\n\n"
             "Scope:\n"
@@ -517,8 +596,11 @@ def validate_clickup_draft(
     target_status: Optional[str] = None,
     is_mr_dedicate: bool = False,
     needs_in_progress_first: bool = False,
+    findings_file: Optional[Path] = None,
+    prev_findings_file: Optional[Path] = None,
+    warnings_out: Optional[List[str]] = None,
 ) -> Tuple[bool, List[str]]:
-    """Pre-flight validator enforcing ClickUp comment hygiene & company KPI changelog policy."""
+    """Pre-flight validator enforcing ClickUp comment hygiene, company KPI policy, and canonical findings SSOT."""
     errors: List[str] = []
     p = Path(file_path).expanduser().resolve()
 
@@ -566,6 +648,30 @@ def validate_clickup_draft(
             if not any(h in low_txt for h in ("review focus:", "please review focus on:")):
                 errors.append("Missing mandatory changelog section `Review focus:`.")
 
+    review_cfg = resolve_review_settings()
+    len_warn = clickup_length_warning(text, int(review_cfg.get("clickup_max_lines") or 15))
+    if len_warn and warnings_out is not None:
+        warnings_out.append(len_warn)
+
+    if findings_file is not None:
+        doc = load_findings(findings_file)
+        prev_doc = None
+        if prev_findings_file is not None:
+            prev_doc = load_findings(prev_findings_file)
+        elif doc.get("iid") and doc.get("round") and int(doc["round"]) > 1:
+            prev_p = latest_prior_findings(Path(findings_file).resolve().parent, int(doc["iid"]), before_round=int(doc["round"]))
+            if prev_p:
+                prev_doc = load_findings(prev_p)
+        f_errs, f_warns = validate_findings(
+            doc,
+            prev_doc=prev_doc,
+            must_fix_soft_cap=int(review_cfg.get("must_fix_soft_cap") or 5),
+        )
+        errors.extend(f_errs)
+        if warnings_out is not None:
+            warnings_out.extend(f_warns)
+        errors.extend(check_channel_draft(doc, text, channel="clickup"))
+
     return (len(errors) == 0), errors
 
 
@@ -575,6 +681,7 @@ def post_clickup_update(
     target_status: Optional[str] = None,
     attach_files: Optional[str] = None,
     repo_dir: Optional[Path] = None,
+    findings_file: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Validate draft against all governance gates, then execute `task_sync.py`."""
     ts_script = _get_task_sync_script()
@@ -589,6 +696,7 @@ def post_clickup_update(
         target_status=target_status,
         is_mr_dedicate=snapshot["is_mr_dedicate"],
         needs_in_progress_first=snapshot["needs_in_progress_first"],
+        findings_file=findings_file,
     )
     if not ok:
         raise ValueError("ClickUp pre-flight validation failed:\n- " + "\n- ".join(errs))
@@ -601,7 +709,7 @@ def post_clickup_update(
         cmd.extend(["--attach", attach_files])
 
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
-    output = (proc.stdout + "\n" + proc.stderr).strip()
+    output = mask_secrets((proc.stdout + "\n" + proc.stderr).strip())
     if proc.returncode != 0:
         raise RuntimeError(f"task_sync.py exited with code {proc.returncode}:\n{output}")
 

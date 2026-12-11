@@ -46,6 +46,7 @@ from env_paths import (
     resolve_system_chrome_user_data_dir,
     resolve_task_sync_root,
 )
+from findings import mask_secrets
 from repo_resolver import ParsedPRUrl, parse_pr_url
 
 PROFILE_DIR = resolve_review_chrome_profile_dir()
@@ -719,7 +720,7 @@ class GitLabClient:
         )
 
         if st_mr >= 400 or not isinstance(mr_data, dict):
-            raise RuntimeError(f"GitLab GET MR !{self.mr.iid} failed (HTTP {st_mr}): {mr_data}")
+            raise RuntimeError(mask_secrets(f"GitLab GET MR !{self.mr.iid} failed (HTTP {st_mr}): {mr_data}"))
 
         notes_list = notes_data if (st_notes < 400 and isinstance(notes_data, list)) else []
         approvals = app_data if (st_app < 400 and isinstance(app_data, dict)) else {}
@@ -798,7 +799,7 @@ class GitLabClient:
 
         st, resp = self.request_api("POST", self._api_path("/notes"), {"body": clean_body})
         if st >= 400 or not isinstance(resp, dict) or not resp.get("id"):
-            raise RuntimeError(f"GitLab POST comment failed on MR !{self.mr.iid} (HTTP {st}): {resp}")
+            raise RuntimeError(mask_secrets(f"GitLab POST comment failed on MR !{self.mr.iid} (HTTP {st}): {resp}"))
 
         note_id = resp["id"]
         return {
@@ -875,7 +876,7 @@ class GitLabClient:
                 )
                 if st_uncheck >= 400:
                     raise GitLabSafetyLockError(
-                        f"Failed to uncheck 'Delete source branch' on MR !{self.mr.iid} (HTTP {st_uncheck}): {uncheck_resp}"
+                        mask_secrets(f"Failed to uncheck 'Delete source branch' on MR !{self.mr.iid} (HTTP {st_uncheck}): {uncheck_resp}")
                     )
                 source_branch_flag_unchecked = True
 
@@ -905,7 +906,7 @@ class GitLabClient:
             st_m, m_resp = self.request_api("PUT", self._api_path("/merge"), merge_payload)
             if st_m >= 400:
                 raise RuntimeError(
-                    f"GitLab PUT /merge failed on MR !{self.mr.iid} (HTTP {st_m}): {m_resp}"
+                    mask_secrets(f"GitLab PUT /merge failed on MR !{self.mr.iid} (HTTP {st_m}): {m_resp}")
                 )
 
             # Step 6: Confirm final state + verify source branch still exists
@@ -941,6 +942,76 @@ class GitLabClient:
                 "source_branch_preserved": not bool(delete_source_branch),
                 "source_branch_still_exists": source_branch_still_exists,
                 "comment": comment_res,
+            }
+
+    def verify_merge(self, expect_sha: str, require_source_branch: bool = True) -> Dict[str, Any]:
+        """
+        Post-merge verification for delegated/dev-executed merges:
+        confirm MR is `merged`, merged commit/parent chain matches `expect_sha`,
+        and source branch is still preserved on remote.
+        """
+        with self.session():
+            info = self.inspect_mr()
+            errors: List[str] = []
+            if info["state"] != "merged":
+                errors.append(f"MR !{self.mr.iid} state is '{info['state']}', expected 'merged'.")
+
+            exp = (expect_sha or "").strip().lower()
+            mr_head_sha = (info.get("head_sha") or "").strip()
+            merge_commit_sha = (info.get("merge_commit_sha") or "").strip()
+            parent_ids: List[str] = []
+
+            if merge_commit_sha:
+                st_c, c_data = self.request_api(
+                    "GET",
+                    self._project_api_path(f"/repository/commits/{merge_commit_sha}"),
+                )
+                if st_c < 400 and isinstance(c_data, dict):
+                    parent_ids = [str(x) for x in (c_data.get("parent_ids") or [])]
+
+            if not exp:
+                sha_verified = False
+                errors.append("Missing --expect-sha.")
+            elif merge_commit_sha and parent_ids:
+                in_parents = merge_commit_sha.lower().startswith(exp) or any(
+                    p.lower().startswith(exp) for p in parent_ids
+                )
+                head_ok = (not mr_head_sha) or mr_head_sha.lower().startswith(exp)
+                sha_verified = in_parents and head_ok
+            elif merge_commit_sha:
+                sha_verified = merge_commit_sha.lower().startswith(exp) or mr_head_sha.lower().startswith(exp)
+            else:
+                sha_verified = mr_head_sha.lower().startswith(exp)
+
+            if exp and not sha_verified:
+                errors.append(
+                    f"SHA verification failed: expected '{expect_sha}', got MR head '{mr_head_sha[:12]}', "
+                    f"merge commit '{merge_commit_sha[:12]}' (parents={', '.join(p[:12] for p in parent_ids) or 'none'})."
+                )
+
+            source_branch_still_exists: Optional[bool] = None
+            if require_source_branch and info.get("source_branch"):
+                enc_br = urllib.parse.quote(info["source_branch"], safe="")
+                st_br, _ = self.request_api("GET", self._project_api_path(f"/repository/branches/{enc_br}"))
+                source_branch_still_exists = (st_br == 200)
+                if not source_branch_still_exists:
+                    errors.append(
+                        f"Source branch '{info['source_branch']}' was deleted or not found on remote."
+                    )
+
+            return {
+                "ok": len(errors) == 0,
+                "mr_url": self.mr.web_url,
+                "iid": self.mr.iid,
+                "state": info["state"],
+                "expect_sha": expect_sha,
+                "mr_head_sha": mr_head_sha,
+                "merge_commit_sha": merge_commit_sha or None,
+                "merge_parent_ids": parent_ids,
+                "sha_verified": sha_verified,
+                "source_branch": info.get("source_branch") or "",
+                "source_branch_still_exists": source_branch_still_exists,
+                "errors": errors,
             }
 
 

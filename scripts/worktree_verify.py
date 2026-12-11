@@ -26,8 +26,9 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from context_radar import scan_context_radar
-from diff_risk_audit import scan_diff_risks
-from env_paths import resolve_forbidden_identity_terms, resolve_process_task_root
+from diff_risk_audit import detect_scope_drift, scan_diff_risks
+from env_paths import resolve_forbidden_identity_terms, resolve_process_task_root, resolve_review_settings
+from findings import detect_ui_files, mask_obj, mask_secrets, render_verification_block
 
 BLACKLIST_PREFIXES = (
     "tasks/",
@@ -719,7 +720,7 @@ def _exec_single_gate(
 
     tail = ""
     if not passed:
-        tail = combined[-1200:]
+        tail = mask_secrets(combined[-1200:])
     elif legacy_only_warning:
         tail = "[LEGACY_ONLY_WARN] 0 offenses in MR-modified files (untouched legacy offenses ignored)."
 
@@ -807,6 +808,7 @@ def run_worktree_verification(
     explicit_cmds: Optional[List[str]] = None,
     skip_tests: bool = False,
     receipt_path: Optional[Path] = None,
+    declared_file_scope: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Execute complete isolated verification on `head_sha` vs `base_ref`:
@@ -882,6 +884,37 @@ def run_worktree_verification(
         run_cmd(["git", "worktree", "prune"], cwd=repo_dir, timeout=10)
 
     all_quality_pass = all(r["passed"] for r in quality_results)
+
+    review_cfg = resolve_review_settings()
+    ui_files = detect_ui_files(changed_paths, review_cfg.get("ui_path_patterns") or [])  # type: ignore[arg-type]
+    ui_affecting = bool(ui_files)
+
+    if declared_file_scope:
+        drift_paths = detect_scope_drift(changed_paths, declared_file_scope)
+        if drift_paths:
+            if diff_risk_result is None:
+                diff_risk_result = {
+                    "engine": "standalone-fallback",
+                    "passed": True,
+                    "critical_count": 0,
+                    "warn_count": 0,
+                    "findings": [],
+                }
+            dr_findings = list(diff_risk_result.get("findings") or [])
+            for dp in drift_paths[:20]:
+                dr_findings.append(
+                    {
+                        "rule": "SCOPE_DRIFT",
+                        "severity": "WARN",
+                        "file": dp,
+                        "line": 0,
+                        "snippet": "",
+                        "message": "Changed path outside declared File Scope; confirm scope or split MR.",
+                    }
+                )
+            diff_risk_result["findings"] = dr_findings
+            diff_risk_result["warn_count"] = int(diff_risk_result.get("warn_count") or 0) + len(drift_paths[:20])
+
     diff_risk_pass = bool(diff_risk_result["passed"]) if diff_risk_result else True
     overall_pass = bool(merge_info["clean"] and hygiene_info["passed"] and diff_risk_pass and all_quality_pass)
 
@@ -893,6 +926,8 @@ def run_worktree_verification(
         "short_sha": head_sha[:7],
         "duration_sec": round(time.time() - t0, 2),
         "node_bin_dir": str(node_bin_dir) if node_bin_dir else None,
+        "ui_affecting": ui_affecting,
+        "ui_files": ui_files[:20],
         "mergeability": merge_info,
         "diff": diff_info,
         "hygiene": hygiene_info,
@@ -900,9 +935,10 @@ def run_worktree_verification(
         "context_radar": context_radar_result,
         "quality_gates": quality_results,
     }
+    receipt["verification_block"] = render_verification_block(receipt)
 
     if receipt_path:
         receipt_path.parent.mkdir(parents=True, exist_ok=True)
-        receipt_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding="utf-8")
+        receipt_path.write_text(json.dumps(mask_obj(receipt), indent=2, ensure_ascii=False), encoding="utf-8")
 
     return receipt

@@ -10,7 +10,7 @@
 - [skill.json](skill.json): Skill manifest, runtime requirements, and CLI tool index.
 - [config/local.example.json](config/local.example.json): Template for machine-local overrides (copy to gitignored `config/local.json`).
 - `references/`: [platform_lenses.md](references/platform_lenses.md), [review_checklist.md](references/review_checklist.md), and [comment_templates.md](references/comment_templates.md).
-- `scripts/`: Core CLI & modules ([cr.py](scripts/cr.py), [env_paths.py](scripts/env_paths.py), [repo_resolver.py](scripts/repo_resolver.py), [context_radar.py](scripts/context_radar.py), [diff_risk_audit.py](scripts/diff_risk_audit.py), [worktree_verify.py](scripts/worktree_verify.py), [gitlab_cdp.py](scripts/gitlab_cdp.py), [clickup_bridge.py](scripts/clickup_bridge.py)).
+- `scripts/`: Core CLI & modules ([cr.py](scripts/cr.py), [findings.py](scripts/findings.py), [env_paths.py](scripts/env_paths.py), [repo_resolver.py](scripts/repo_resolver.py), [context_radar.py](scripts/context_radar.py), [diff_risk_audit.py](scripts/diff_risk_audit.py), [worktree_verify.py](scripts/worktree_verify.py), [gitlab_cdp.py](scripts/gitlab_cdp.py), [clickup_bridge.py](scripts/clickup_bridge.py)).
 - [tests/test_cr.py](tests/test_cr.py): Unit and integration test suite.
 
 ---

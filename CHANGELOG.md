@@ -1,5 +1,19 @@
 # Changelog — `pr-code-review`
 
+## `v2.3.0` — `2026-12-11`
+
+- **Canonical Findings SSOT & Finding Lifecycle ([scripts/findings.py](scripts/findings.py), [scripts/clickup_bridge.py](scripts/clickup_bridge.py), [scripts/cr.py](scripts/cr.py)):**
+  - Added `mr<IID>_r<N>.findings.md` (`clickup-draft --kind findings`) as Single Source of Truth per review round with stable `F1..Fn` IDs, mandatory root-cause tags (`dev-bug`, `spec-gap`, `guardrail-gap`), generic category taxonomy, and lifecycle statuses (`open`, `resolved`, `regressed`, `waived`, `deferred`).
+  - Enforced `--findings` sync validation across `gitlab-comment --dry-run`, `clickup-post --dry-run`, and `ship --dry-run` (verdict-first Line 1, open Must Fix coverage, no unknown IDs, carry-forward `Not run` gates, deferred follow-up ledger requiring `APPROVED WITH FOLLOW-UPS`).
+  - Added channel de-duplication for `Both` (`clickup_max_lines` warning budget + compact ClickUp summary linking to full GitLab MR note) and single `comment_language` per round.
+- **Severity Calibration, Out-of-Band Spec Gaps & Runtime Gate ([SKILL.md](SKILL.md), [references/review_checklist.md](references/review_checklist.md), [references/comment_templates.md](references/comment_templates.md)):**
+  - Replaced category-based Must Fix triggers with the criteria-based **Merge-Blocking Test** (soft cap 5 Must Fix items, max 4 lines per finding).
+  - Separated `Spec Gap` out-of-band by default (`Spec Gap / Follow-up`), added 3-bucket `## Verification` matrix (`Ran & passed`, `Ran & failed`, `Not run`), UI-affecting detection (`ui_affecting` + `Runtime: VERIFIED | NOT VERIFIED` on line 2), and recurring-category radar (`Recurring Cat`) across recent MRs.
+- **Delegated Merge Verify, Config-Driven Diff Risks & Secret Masking ([scripts/gitlab_cdp.py](scripts/gitlab_cdp.py), [scripts/diff_risk_audit.py](scripts/diff_risk_audit.py), [scripts/worktree_verify.py](scripts/worktree_verify.py), [config/local.example.json](config/local.example.json)):**
+  - Added `cr.py verify-merge --expect-sha` to confirm merged commit / parent chain SHA and source branch preservation when merges are delegated.
+  - Added generic config-driven `WARN` rules (`generated_artifact_patterns`, `production_origins`, `risk_rule_packs`, placeholder/fake-data/TODO detection, and `File Scope` drift detection).
+  - Masked token-like strings across CLI output, gate tails, error messages, and `.probes/*.json` receipts.
+
 ## `v2.2.0` — `2026-12-11`
 
 - **Worktree Runtime, Monorepo & Diff Hygiene ([scripts/worktree_verify.py](scripts/worktree_verify.py)):**

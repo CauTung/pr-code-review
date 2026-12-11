@@ -20,7 +20,9 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Tuple
 
-from env_paths import resolve_process_task_root
+import fnmatch
+
+from env_paths import resolve_process_task_root, resolve_review_settings
 
 IGNORED_EXTS = (
     ".md", ".json", ".lock", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp",
@@ -266,15 +268,179 @@ def _delegate_to_process_task(repo_dir: Path, base_ref: str, head_sha: str) -> D
     }
 
 
+# ---------------------------------------------------------------------------
+# Generic, config-driven WARN rules (never block; never hardcode project strings)
+# ---------------------------------------------------------------------------
+
+EXTRA_SKIP_EXTS = (".md", ".lock", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".woff", ".woff2", ".map")
+PLACEHOLDER_RULES: List[Tuple[str, re.Pattern, str]] = [
+    (
+        "DEAD_LINK_PLACEHOLDER",
+        re.compile(r"""\bhref\s*=\s*["']#["']|default:\s*["']#["']"""),
+        "Dead `#` link / fallback added in user-facing output; render the link only when a real URL exists.",
+    ),
+    (
+        "LOREM_OR_FAKE_DATA",
+        re.compile(r"(?i)\blorem ipsum\b|\b(?:\+?\d{1,3}[\s-]?)?(?:0{6,}|1234567890|9{7,})\b"),
+        "Placeholder copy or fake phone/ID sequence added; source from settings/data or omit gracefully.",
+    ),
+    (
+        "TODO_IN_DIFF",
+        re.compile(r"\b(?:TODO|FIXME|XXX|HACK)\b"),
+        "New TODO/FIXME marker added; track it in a ticket or resolve before merge.",
+    ),
+]
+ABS_ORIGIN_RE = re.compile(r"https?://[A-Za-z0-9.\-]+(?::\d+)?")
+
+
+def _path_matches(path: str, patterns: List[str]) -> bool:
+    norm = path.replace("\\", "/")
+    return any(fnmatch.fnmatch(norm, p) or fnmatch.fnmatch("/" + norm, p) for p in patterns if p)
+
+
+def _is_extra_skipped(file_path: str) -> bool:
+    norm = file_path.replace("\\", "/").lower()
+    if norm.endswith(EXTRA_SKIP_EXTS) or ".min." in norm:
+        return True
+    base = os.path.basename(norm)
+    if base.startswith("test_") or ".spec." in base or ".test." in base:
+        return True
+    return any(seg in IGNORED_DIRS for seg in [p for p in norm.split("/") if p][:-1])
+
+
+def scan_extra_rules(
+    file_lines: Dict[str, List[Tuple[int, str]]],
+    settings: Dict[str, Any] | None = None,
+) -> List[Dict[str, Any]]:
+    """
+    Generic WARN rules on added lines:
+    - Generated/dev artifact committed (`generated_artifact_patterns` globs)
+    - Placeholder / fake data / TODO markers
+    - Hardcoded environment origins (`production_origins`)
+    - Stack rule packs (`risk_rule_packs`: [{id, pattern, message, path_glob?, severity?}])
+    """
+    cfg = settings if settings is not None else resolve_review_settings()
+    gen_pats = [str(p) for p in (cfg.get("generated_artifact_patterns") or [])]
+    origins = [str(o).rstrip("/").lower() for o in (cfg.get("production_origins") or []) if str(o).strip()]
+    packs: List[Tuple[str, str, re.Pattern, str, List[str]]] = []
+    for pack in cfg.get("risk_rule_packs") or []:
+        if not isinstance(pack, dict) or not pack.get("pattern"):
+            continue
+        try:
+            pat = re.compile(str(pack["pattern"]))
+        except re.error:
+            continue
+        globs = pack.get("path_glob") or []
+        if isinstance(globs, str):
+            globs = [globs]
+        sev = str(pack.get("severity") or "WARN").upper()
+        packs.append((str(pack.get("id") or "RULE_PACK"), sev if sev in ("WARN", "CRITICAL") else "WARN", pat, str(pack.get("message") or "Rule pack match."), list(globs)))
+
+    findings: List[Dict[str, Any]] = []
+    for file_path, numbered in sorted(file_lines.items()):
+        if gen_pats and _path_matches(file_path, gen_pats):
+            findings.append({
+                "rule": "GENERATED_ARTIFACT_COMMITTED",
+                "severity": "WARN",
+                "file": file_path,
+                "line": numbered[0][0] if numbered else 0,
+                "snippet": "",
+                "message": "Generated/dev artifact changed in PR; revert to target content unless intentional.",
+            })
+            continue
+        if _is_extra_skipped(file_path):
+            continue
+        for ln, raw in numbered:
+            stripped = raw.strip()
+            if not stripped or any(tok in raw for tok in SUPPRESS_TOKENS):
+                continue
+            for rule_id, pat, msg in PLACEHOLDER_RULES:
+                if pat.search(stripped):
+                    findings.append({"rule": rule_id, "severity": "WARN", "file": file_path, "line": ln, "snippet": stripped[:120], "message": msg})
+            if origins:
+                for m in ABS_ORIGIN_RE.finditer(stripped):
+                    if m.group(0).rstrip("/").lower() in origins:
+                        findings.append({
+                            "rule": "HARDCODED_ENV_ORIGIN",
+                            "severity": "WARN",
+                            "file": file_path,
+                            "line": ln,
+                            "snippet": stripped[:120],
+                            "message": "Absolute environment origin hardcoded; use the project's base-URL helper/config.",
+                        })
+                        break
+            for rule_id, sev, pat, msg, globs in packs:
+                if globs and not _path_matches(file_path, globs):
+                    continue
+                if pat.search(raw):
+                    findings.append({"rule": rule_id, "severity": sev, "file": file_path, "line": ln, "snippet": stripped[:120], "message": msg})
+    return findings
+
+
+def detect_scope_drift(changed_paths: List[str], scope_globs: List[str]) -> List[str]:
+    """Return changed paths outside the task's declared File Scope (empty when no scope declared)."""
+    globs = [g.strip() for g in scope_globs if g and g.strip()]
+    if not globs:
+        return []
+    expanded: List[str] = []
+    for g in globs:
+        expanded.append(g)
+        if not any(ch in g for ch in "*?[") :
+            expanded.append(g.rstrip("/") + "/*")
+    return [p for p in changed_paths if not _path_matches(p, expanded)]
+
+
+FILE_SCOPE_HEADING_RE = re.compile(r"^#{1,6}\s*.*\bfile\s+scope\b", re.IGNORECASE)
+BACKTICK_PATH_RE = re.compile(r"`([^`\s]+[/.][^`\s]*)`")
+
+
+def parse_file_scope(markdown_text: str) -> List[str]:
+    """Extract backticked paths/globs listed under a `File Scope` heading in a spec/ticket."""
+    out: List[str] = []
+    in_scope = False
+    level = 0
+    for raw in (markdown_text or "").splitlines():
+        line = raw.rstrip()
+        if line.lstrip().startswith("#"):
+            hashes = len(line.lstrip()) - len(line.lstrip().lstrip("#"))
+            if FILE_SCOPE_HEADING_RE.match(line.lstrip()):
+                in_scope, level = True, hashes
+                continue
+            if in_scope and hashes <= level:
+                in_scope = False
+        if in_scope:
+            out.extend(BACKTICK_PATH_RE.findall(line))
+    return list(dict.fromkeys(out))
+
+
+def _merge_extra(result: Dict[str, Any], extra: List[Dict[str, Any]]) -> Dict[str, Any]:
+    if not extra:
+        return result
+    merged = dict(result)
+    merged["findings"] = list(result.get("findings") or []) + extra
+    merged["warn_count"] = int(result.get("warn_count") or 0) + sum(1 for f in extra if f["severity"] == "WARN")
+    crit_extra = sum(1 for f in extra if f["severity"] == "CRITICAL")
+    merged["critical_count"] = int(result.get("critical_count") or 0) + crit_extra
+    merged["passed"] = bool(result.get("passed", True)) and crit_extra == 0
+    merged["extra_rules"] = len(extra)
+    return merged
+
+
 def scan_diff_risks(repo_dir: Path, base_ref: str, head_sha: str) -> Dict[str, Any]:
     """
     Run diff-scoped security, loop, complexity, and reliability scan on `base_ref...head_sha`.
     Prefers `process-task/scripts/security/audit_diff_quality.py` (SSOT) when available,
     falling back to the standalone scanner on machines without `process-task`.
+    Generic config-driven WARN rules (`scan_extra_rules`) always run on top.
     """
+    file_lines = extract_added_hunks(repo_dir, base_ref, head_sha)
+    try:
+        extra = scan_extra_rules(file_lines)
+    except Exception:
+        extra = []
+
     delegated = _delegate_to_process_task(repo_dir, base_ref, head_sha)
     if delegated is not None:
-        return delegated
+        return _merge_extra(delegated, extra)
 
-    file_lines = extract_added_hunks(repo_dir, base_ref, head_sha)
-    return scan_added_lines(file_lines)
+    return _merge_extra(scan_added_lines(file_lines), extra)

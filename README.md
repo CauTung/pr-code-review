@@ -38,7 +38,10 @@ python3 scripts/cr.py review <MR_OR_PR_URL> [--since-sha PREV_SHA]
 python3 scripts/cr.py diff <MR_OR_PR_URL> [--since-sha PREV_SHA] [--no-fetch]
 
 # Post-approval merge (preserves source branch by default) + optional GitLab/ClickUp update
-python3 scripts/cr.py ship <MR_URL> --channel <auto|gitlab|clickup|both|none> --expect-sha <SHA> [--dry-run]
+python3 scripts/cr.py ship <MR_URL> --channel <auto|gitlab|clickup|both|none> [--findings FILE] --expect-sha <SHA> [--dry-run]
+
+# Verify delegated/dev-executed merge SHA and source branch preservation
+python3 scripts/cr.py verify-merge <MR_URL> --expect-sha <SHA>
 ```
 
 ## Repository Structure
@@ -50,7 +53,7 @@ python3 scripts/cr.py ship <MR_URL> --channel <auto|gitlab|clickup|both|none> --
 - [`LICENSE`](LICENSE) — MIT License
 - [`config/local.example.json`](config/local.example.json) — Template for optional local overrides (`config/local.json`)
 - `references/` — [`platform_lenses.md`](references/platform_lenses.md), [`review_checklist.md`](references/review_checklist.md), [`comment_templates.md`](references/comment_templates.md)
-- `scripts/` — `cr.py`, `env_paths.py`, `repo_resolver.py`, `context_radar.py`, `diff_risk_audit.py`, `worktree_verify.py`, `gitlab_cdp.py`, `clickup_bridge.py`
+- `scripts/` — `cr.py`, `findings.py`, `env_paths.py`, `repo_resolver.py`, `context_radar.py`, `diff_risk_audit.py`, `worktree_verify.py`, `gitlab_cdp.py`, `clickup_bridge.py`
 - `tests/` — [`test_cr.py`](tests/test_cr.py) unit & integration suite
 
 ## Run Unit Tests

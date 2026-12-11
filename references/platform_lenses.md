@@ -44,3 +44,22 @@ Always apply **Section 0** regardless of tech stack (works for any platform — 
 ### 5. Backend APIs / Laravel / Python / Databases
 - **Queries, Migrations & Boundaries**: Eager-load relations against N+1, index new filter/sort columns, paginate lists, push slow external I/O to queues, use expand-and-contract zero-downtime migrations, centralize AuthZ in framework Policies/Middleware, wrap multi-step writes in transactions, and require idempotency keys on retries/webhooks.
 - **Transaction Boundaries & Lock Ordering**: Keep shared counter, telemetry, or external-usage writes outside business transactions (record after commit/rollback) to prevent `40P01` deadlocks, hot-row serialization, lost usage counts on rollback, and Postgres `25P02` aborted-transaction traps (where `try/catch` without `SAVEPOINT` cannot rescue subsequent queries).
+
+---
+
+## Config-Driven Diff-Risk Rule Packs (`config/local.json -> review`)
+
+`scripts/diff_risk_audit.py` keeps core rules stack-agnostic and emits non-blocking `WARN` signals from `config/local.json -> review`:
+
+- `generated_artifact_patterns`: glob list for framework dev-artifact outputs that should not be committed (e.g., `["*dev-types.d.ts", "*/.cache/*"]`).
+- `production_origins`: origin URLs (`["https://shop.example.com"]`) flagged when hardcoded in source files instead of using the project's base-URL helper.
+- `risk_rule_packs`: list of `{id, pattern, message, path_glob?, severity?}` objects to plug in per-stack template or escaping checks without modifying core scripts:
+  ```json
+  {
+    "id": "UNESCAPED_TEMPLATE_VAR",
+    "path_glob": ["*.liquid", "*.twig"],
+    "pattern": "\\{\\{\\s*(?:settings|meta|entry)\\.[a-z0-9_.]+\\s*\\}\\}(?!.*\\|\\s*escape)",
+    "message": "Staff-editable template variable rendered without escaping.",
+    "severity": "WARN"
+  }
+  ```
