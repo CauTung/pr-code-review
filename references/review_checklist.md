@@ -51,7 +51,7 @@ Before approving, mentally simulate real user and runtime transitions instead of
 
 ## Severity Classification (Merge-Blocking Test) & ET Escalation Rule
 
-**Merge-Blocking Test:** A finding qualifies as `Must Fix` ONLY if it causes a **realistic user/data/security failure on a reachable path**, **violates an explicit AC**, or **fails a required quality gate**. Category alone (a11y, layout, editor lifecycle, docs) never auto-qualifies as `Must Fix`. Soft cap: **5 Must Fix items** (if exceeded, re-triage or add `Must Fix justification:`). Max **4 lines per finding**.
+**Merge-Blocking Test:** A finding qualifies as `Must Fix` ONLY if it causes a **realistic user/data/security failure on a reachable path**, **violates an explicit AC**, or **fails a required quality gate**. Category alone (a11y, layout, editor lifecycle, docs) never auto-qualifies as `Must Fix`. Soft cap: **5 Must Fix items** — if a PR genuinely has `>5` blockers, issue `REQUEST CHANGES` recommending rework or splitting rather than downgrading real blockers to `Should Fix`, and record `Must Fix justification:` in `findings.md`. Max **4 lines per finding**.
 
 | Category | Criteria | Action |
 | :--- | :--- | :--- |

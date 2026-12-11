@@ -8,39 +8,43 @@ description: >-
 
 Portable, stack-agnostic Senior Tech Lead Code Review workflow powered by [`scripts/cr.py`](scripts/cr.py) (`CR="python3 <SKILL_DIR>/scripts/cr.py"` — use `python` on Windows).
 
-## Hard Gates (Mandatory)
+## Safety Hard Gates (Mandatory)
 
 <HARD-GATE>
 
-1. **`cr.py` Fast Path**: Use `$CR review` and `$CR diff` instead of manual git/browser loops; never `git checkout` a dirty tree (fall back to `gitlab-login` or `browser` only if `AUTH_REQUIRED` persists after `gitlab-sync-chrome`).
-2. **Project Context First**: Read repo-local and workspace-parent `AGENTS.md` / `CLAUDE.md` / `tasks/CONSTRAINTS.md` plus only the matching stack section in `platform_lenses.md`, obeying channel rules and `config/local.json` overrides.
-3. **Full Context & Large-PR Gate**: Audit full modified files, callers, and `origin/<target>` siblings; for `CRITICAL` or `>20` source-file PRs, read every modified service, domain, dialog, and test file in full and verify test authenticity before issuing a verdict.
-4. **Dev Bug vs Spec Gap**: Tag every finding `dev-bug` | `spec-gap` | `guardrail-gap`; keep `Spec Gap` out of Must Fix/Should Fix in `Spec Gap / Follow-up` recommending a separate ticket/CR, never charge PM extra ET for dev bugs, and treat user-approved inline scope additions as fresh code on the next round.
-5. **Draft-First & Human Gate**: Present verdict, trade-offs, findings, and target channel (`GitLab` | `ClickUp` | `Both` | `None`), then **STOP** until explicit user approval before posting, merging, or writing `tasks/CONSTRAINTS.md`.
-6. **Merge Ownership & Branch Safety**: Reviewer merges via `$CR ship --expect-sha` preserving the source branch by default; if merging is delegated to the dev, state the verified SHA and keep-branch requirement in the review comment and run `$CR verify-merge` before posting final status.
-7. **Canonical Findings SSOT**: Maintain one `mr<IID>_r<N>.findings.md` per round (`F1..Fn`), render optional channel drafts from it in one consistent language, and validate with `--dry-run --findings`.
-8. **Secret Hygiene**: Never echo credentials or tokens in shell commands (pass via env or credentials files); `cr.py` masks token-like strings in CLI output and `.probes/*.json`.
+1. **Human Gate Before External Side Effects**: Present the verdict, trade-offs, findings, and target channel (`GitLab` | `ClickUp` | `Both` | `None`), then **STOP** until explicit user approval before posting comments, merging, or editing `tasks/CONSTRAINTS.md`.
+2. **SHA Lock & Source Branch Preservation**: Reviewer merges via `$CR ship --expect-sha <VERIFIED_SHA>` keeping the source branch by default; if merging is delegated to the dev, state the verified SHA and keep-branch requirement in the review comment and run `$CR verify-merge` before posting final status.
+3. **Dirty Working Tree Protection**: Do not run `git checkout` over a dirty working tree.
+4. **Secret Hygiene**: Do not echo credentials or tokens in shell commands (pass via env or credentials files); `cr.py` masks token-like strings in printed output and `.probes/*.json`.
 
 </HARD-GATE>
 
 ## Senior Tech Lead Review Mindset
 
-### 1. Risk-Tiered Triage *(classify by mechanism & changed logic — never by file/page name)*
+### 1. Risk-Tiered Triage *(classify by mechanism & changed logic — not by file/page name)*
 
-| Tier | Scope | Required Depth |
+| Tier | Scope | Review Path & Depth |
 | :--- | :--- | :--- |
-| `LOW` | Copy, label, CSS spacing, or display-order tweaks (even in Checkout, Auth, or Payment templates) with zero logic/state/calculation changes | Quality gates + quick visual/responsive check |
-| `MEDIUM` | Bounded feature, UI, CRM, or API change without money, auth, or migration invariants | Full spec + sibling audit + state-transition walkthrough |
-| `CRITICAL` | Execution logic, state invariants, or contracts for Money/Payments, AuthN/AuthZ/RBAC/Secrets, Transactional Order/Inventory writes, DB migrations, or Breaking Core APIs | Audit every caller, transaction, idempotency guard, race condition, and rollback path |
+| `LOW` | Copy, label, CSS spacing, display-order tweaks (even inside Checkout, Auth, or Payment templates) with zero logic/state/calculation changes, or mechanical bulk renames (only when build/tests pass and string/dynamic references—config keys, route names, reflection, dynamic templates—have been grepped) | **Fast-Track**: verify quality gates + quick visual/responsive check; skip `>20`-file full-read and `findings.md` ceremony (still requires `Runtime:` line if `UI Affecting: YES`) |
+| `MEDIUM` | Bounded feature, UI, CRM, or API change without money, auth, or migration invariants | Full modified files + AC + sibling audit + state-transition walkthrough + canonical `findings.md` |
+| `CRITICAL` | Execution logic, state invariants, or contracts for Money/Payments, AuthN/AuthZ/RBAC/Secrets, Transactional Order/Inventory writes, DB migrations, or Breaking Core APIs | Audit every caller, transaction, idempotency guard, race condition, deploy/rollback order, and canonical `findings.md` |
 
-### 2. Core Engineering & Runtime Gates
+- **Post-Diff Tier Re-Confirmation**: Initial triage is provisional. Re-confirm the tier after reading the diff — promote immediately if hidden logic, state mutation, or contract changes appear. If a `LOW` PR touches any execution or state logic, exit Fast-Track and switch to the full `MEDIUM`/`CRITICAL` workflow.
 
+### 2. Engineering Judgment & Production Readiness
+
+- **Platform-Native & Simplicity First (KISS / YAGNI)**: Before line-by-line review, verify whether the platform, framework, or CMS already supports the behavior natively via config or built-in APIs ([`platform_lenses.md`](references/platform_lenses.md)). Flag both reinvented native features and over-engineered abstractions (unnecessary factories, wrappers, or indirection added for simple requirements).
+- **Blast Radius, Operability & Backward Compatibility**: Separate `Feature-Scoped` vs `Core/Shared` edits; check safe fallback on unseeded data or 3rd-party timeouts, error-path observability (logs/metrics), zero-downtime deploy/migration rollback ordering, backward compatibility with older clients/payloads, LCP/FCP impact, and `10k+` / 4G / double-submit / stale-async edge cases.
 - **Runtime Verification Gate (UI-Affecting)**: When `cr.py` reports `UI Affecting: YES`, every verdict MUST include `Runtime: VERIFIED (<screenshots/receipts via repo-browser-session or preview>)` or `Runtime: NOT VERIFIED (<checks transferred to QA/dev>)` — approvals with `NOT VERIFIED` MUST state it on line 2 of the verdict.
-- **Architecture & Platform-Native First**: Before line-by-line review, check whether the platform/framework/CMS supports the behavior natively; verify root-cause placement, repo helper reuse, and schema/upgrade longevity ([`platform_lenses.md`](references/platform_lenses.md)).
-- **Blast Radius, Rollback & Scale**: Separate `Feature-Scoped` vs `Core/Shared` edits, verify safe fallback on missing seeds or 3rd-party timeouts, guard LCP/FCP (lazy-load hidden modals/tabs), and check `10k+` / 4G / double-submit / stale-async cases.
-- **Severity Calibration (Merge-Blocking Test)**: Skip linter/style noise and unrelated legacy rewrites. A finding is `Must Fix` ONLY if it causes a *reachable user/data/security failure*, *violates an explicit AC*, or *fails a quality gate* — category alone never auto-qualifies. Soft cap: **5 Must Fix items** (re-triage or add `Must Fix justification:`). Keep every finding to `<=4` lines: Title (impact) / Location / Failure scenario / **Fix**.
 
-## 1. Fast CLI Map (`scripts/cr.py`)
+### 3. Severity Calibration & Mentoring
+
+- **Merge-Blocking Test (`Must Fix`)**: Reserve `Must Fix` strictly for defects causing a *reachable user/data/security failure*, *violating an explicit AC*, or *failing a quality gate* — category alone does not auto-qualify.
+  - **Soft Cap (`5 Must Fix`)**: A signal to re-triage or split the PR — if a PR genuinely has `>5` blocking defects, issue `REQUEST CHANGES` recommending rework or splitting rather than downgrading real blockers to `Should Fix`, and record `Must Fix justification:` in `findings.md`.
+- **Constructive Signal (`Nice-to-fix` / `Nit / Consider` & Strengths)**: Include 1–2 non-blocking `Nice-to-fix` (`Nit / Consider`) suggestions (optional for `LOW`; tag `[Nice-to-fix]` in canonical `findings.md`) when they meaningfully improve readability or maintainability, and note 1 concrete good pattern when present; ignore formatter/linter noise and unrelated legacy rewrites. Keep every finding to `<=4` lines: Title (impact) / Location / Failure scenario / **Fix**.
+- **Defect vs Scope Classification**: Tag each finding `dev-bug` | `spec-gap` | `guardrail-gap`. Keep `Spec Gap` items out of `Must Fix` / `Should Fix` under a separate `Spec Gap / Follow-up` section recommending a separate ticket/CR (treat user-approved inline scope additions as fresh code on the next round).
+
+## Fast CLI Map (`scripts/cr.py`)
 
 ```bash
 CR="python3 <SKILL_DIR>/scripts/cr.py"  # use python on Windows
@@ -63,31 +67,43 @@ $CR clickup-post <TASK_ID> --file FILE [--status "..."] [--findings FILE] [--att
 $CR ship <MR_URL> --channel <auto|gitlab|clickup|both|none> [--gitlab-file FILE | --lgtm | --gitlab-comment-text "..."] [--task ID --clickup-file FILE --status "internal reviewed/merged"] [--findings FILE] --expect-sha <SHA> [--dry-run]
 ```
 
-## 2. Streamlined 5-Step Workflow
+## Streamlined 5-Step Workflow
 
-1. **Intake & Machine Verify**:
-   - Run `$CR review <URL> [URL2 ...]` and `$CR diff <URL> --no-fetch`, then apply Hard-Gate #2 and #3.
-   - If the PR touches DB/migrations/API and a local test DB is available, run targeted tests against the **test DB only** and cross-check `origin/<target>` for pre-existing failures.
-   - Cite the verification method (test name, probe input, or full file read) for every "OK/verified" claim, and attempt `>=1` adversarial bypass probe on security-sensitive surfaces before auditing against **`requesting-code-review`** (§4) and [`review_checklist.md`](references/review_checklist.md).
+1. **AC Alignment, Context & Machine Verify**:
+   - **Problem Alignment First**: Read repo-local + workspace-parent `AGENTS.md` / `CLAUDE.md` / `tasks/CONSTRAINTS.md`, `<task_dir>/00_clickup_ticket.md`, and matching stack lens(es) in [`platform_lenses.md`](references/platform_lenses.md) (applying `config/local.json` overrides). Verify first that the PR solves the ticket's Acceptance Criteria — if the approach misunderstands the requirement, stop line-by-line review and align on direction immediately.
+   - **Diff & Tier Confirmation**: Use `$CR review <URL> [URL2 ...]` and `$CR diff <URL> --no-fetch` instead of manual git/browser loops (fall back to `gitlab-login` or `browser` only if `AUTH_REQUIRED` persists after `gitlab-sync-chrome`), then re-confirm the risk tier from actual changed code.
+   - **Full-Read, Size & Criticality Gates**:
+     - For `MEDIUM` / `CRITICAL`, inspect full modified files and `origin/<target>` siblings alongside `$CR diff` (never judge isolated `+/-` hunks alone).
+     - If `>20` non-LOW files: evaluate first whether unrelated changes should be split into smaller MRs before reading everything.
+     - If `CRITICAL` or a cohesive large PR: read every modified service, domain, dialog, and test file in full, and audit test setup for mocked or backdated assertions.
+   - **Evidence & Probes**: For DB/migration/API changes, run targeted tests against the **local test DB only** (`DATABASE_URL_TEST`) and check `origin/<target>` for pre-existing failures. Cite the verification method (test name, probe input, or full file read) for every "OK/verified" claim, run `>=1` adversarial bypass probe on security-sensitive surfaces (using `Adversarial Probes` surfaced by `$CR review`), and audit against **`requesting-code-review`** (§4) and [`review_checklist.md`](references/review_checklist.md).
 
-2. **Canonical Findings, Trade-Offs & Channel Drafts**:
-   - On architectural/spec forks, compare Option A vs Option B with measurable impact and mark **`(Recommended)`** first.
-   - Write the canonical `mr<IID>_r<N>.findings.md` (with 3-bucket `## Verification` block) and render optional channel drafts per [`comment_templates.md`](references/comment_templates.md) — on `Both`, GitLab gets full findings and ClickUp gets a compact summary + note link (`<= clickup_max_lines`).
-   - Validate via `--dry-run --findings`, then pause at Hard-Gate #5.
+2. **Findings, Trade-Offs & Channel Drafts**:
+   - **`LOW` Fast-Track**: When confirmed `LOW` after diff inspection and quality gates pass, skip `mr<IID>_r<N>.findings.md` and 3-bucket `Verification` overhead — draft a concise GitLab comment and/or ClickUp draft directly (retaining the `Runtime:` line if `UI Affecting: YES`), validate via plain `--dry-run` (no `--findings`), and pause at Hard-Gate #1.
+   - **`MEDIUM` / `CRITICAL` SSOT**: On architectural/spec forks, compare Option A vs Option B with measurable impact and mark **`(Recommended)`** first. Record findings in canonical `mr<IID>_r<N>.findings.md` (`F1..Fn`, 3-bucket `## Verification` block) and render optional channel drafts per [`comment_templates.md`](references/comment_templates.md) and **Project & Channel Ops** below, then pause at Hard-Gate #1.
 
 3. **Re-Review (`"dev đã sửa, check lại"`)**:
    - Run `$CR review <MR_URL>` and `$CR diff <URL> --no-fetch --since-sha <PREV_SHA>`.
-   - Set every prior finding ID to `resolved` | `regressed` | `waived (reason, by whom)` | `deferred (ticket/link, owner)` and carry forward all `Not run` gates.
-   - `APPROVED` is blocked while any Must Fix is open, any Should Fix lacks `waived`/`deferred`, or any prior `Not run` gate lacks a waiver; any `deferred` item switches the verdict to `APPROVED WITH FOLLOW-UPS`.
+   - Re-confirm the tier on the `--since-sha` delta: fix commits can introduce new logic. If the delta raises the tier, switch to that tier's full path (including `findings.md`) for the new code.
+   - If `UI Affecting: YES`, re-evaluate and record `Runtime:` on the updated code — never inherit `Runtime: VERIFIED` from an earlier round.
+   - Assign every prior finding ID a status: `resolved` | `regressed` | `waived (reason, by whom)` | `deferred (ticket/link, owner)`, and carry forward all prior `Not run` gates.
+   - `APPROVED` is blocked while any `Must Fix` is open, any `Should Fix` lacks `waived`/`deferred`, or any prior `Not run` gate lacks an explicit waiver; any `deferred` item switches the verdict to `APPROVED WITH FOLLOW-UPS`.
 
-4. **Ship or Delegated Verify**:
-   - Post comments (`$CR gitlab-comment`) or execute `$CR ship --channel ... --findings ... --expect-sha <VERIFIED_SHA>` per Hard-Gate #6, confirming `state: merged` and source branch preservation.
-   - If merging was delegated to the dev, run `$CR verify-merge <MR_URL> --expect-sha <VERIFIED_SHA>` before posting final status.
+4. **Ship or Delegated Merge Verify**:
+   - For `MEDIUM` / `CRITICAL`: post comments (`$CR gitlab-comment`) or execute `$CR ship --channel ... --findings ... --expect-sha <VERIFIED_SHA>` only after explicit approval (Hard-Gate #1), per Hard-Gate #2, confirming `state: merged` and source branch preservation.
+   - For `LOW` Fast-Track (no `findings.md`): only after explicit approval (Hard-Gate #1) and with `--expect-sha` (Hard-Gate #2), never pass `--findings` — use `$CR ship ... --lgtm` or `--gitlab-comment-text "..."` (plus optional `--clickup-file`); for standalone calls use `$CR gitlab-comment --comment-text "..."` or `$CR gitlab-approve-merge --lgtm | --comment-text "..."`.
+   - If merging was delegated to the dev, run `$CR verify-merge <MR_URL> --expect-sha <VERIFIED_SHA>` before posting final ClickUp status.
 
 5. **Recurring-Pattern Loop**:
-   - When `$CR review` surfaces `Recurring Cat` (`>= recurring_threshold` MRs in `recurring_window_days`), draft 1 concise rule for `tasks/CONSTRAINTS.md` or the project's pre-PR checklist (tagging automatable gaps `guardrail-gap`) and wait for approval per Hard-Gate #5.
+   - When `$CR review` surfaces `Recurring Cat` (`>= recurring_threshold` MRs in `recurring_window_days`), draft 1 concise rule for `tasks/CONSTRAINTS.md` or the project's pre-PR checklist (tagging automatable gaps `guardrail-gap`) and wait for approval per Hard-Gate #1.
 
-## 3. References & Resources
+## Project & Channel Ops
+
+- **Channel Selection & De-Duplication**: Obey project-defined channel rules (e.g., `clickup-only` in `tasks/CONSTRAINTS.md`). When posting to `Both`, send full findings to GitLab and a compact summary + GitLab note link (`<= clickup_max_lines`) to ClickUp.
+- **Draft Consistency & Validation**: For `MEDIUM` / `CRITICAL`, render all drafts for a round in one consistent language (`review.comment_language`) from `mr<IID>_r<N>.findings.md` (`Verdict:` first, zero local paths) and validate via `--dry-run --findings`. For `LOW` Fast-Track (no `findings.md`), validate via plain `--dry-run` before requesting user approval.
+- **Scope & PM ET Discipline**: Keep PM ET notes (`--kind pm-et`) strictly scoped to genuine `spec-gap` additions — never request extra PM ET or budget to fix `dev-bug` defects or regressions.
+
+## References & Resources
 
 - [`references/platform_lenses.md`](references/platform_lenses.md) — Universal Stack-Agnostic Lens (§0), 5 stack quick-refs, and config-driven diff-risk rule packs (`review.*`).
 - [`references/review_checklist.md`](references/review_checklist.md) — Sibling audit, state-transition walkthrough, Merge-Blocking Test criteria, 3-bucket evidence matrix, recurring taxonomy, and Dev Bug vs Spec Gap rules.
