@@ -32,7 +32,7 @@ Portable, stack-agnostic Senior Tech Lead PR/MR code review & merge skill powere
 
 ```bash
 # 1-shot MR/PR intake, parallel detached-worktree checks, risk & cross-feature radar
-python3 scripts/cr.py review <MR_OR_PR_URL> [--since-sha PREV_SHA]
+python3 scripts/cr.py review <MR_OR_PR_URL> [--since-sha PREV_SHA] [--static-only] [--allow-untrusted-scripts]
 
 # Token-budgeted diff (full MR or incremental round-N delta)
 python3 scripts/cr.py diff <MR_OR_PR_URL> [--since-sha PREV_SHA] [--no-fetch]

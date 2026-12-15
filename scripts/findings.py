@@ -53,6 +53,7 @@ CATEGORIES = (
     "authz-secrets",
     "lifecycle-cleanup",
     "a11y",
+    "seo-geo",
     "hardcoded-placeholder",
     "generated-artifact",
     "scope-mixing",
@@ -565,6 +566,9 @@ def render_verification_block(receipt: Dict[str, Any]) -> Dict[str, List[str]]:
             failed.append(f"{name} (attributed: {'env?' if env_like else 'PR?'} — confirm vs target baseline)")
     if receipt.get("ui_affecting"):
         not_run.append("runtime/visual check (reason: requires browser/preview — mark VERIFIED or hand to QA)")
+    eg = receipt.get("execution_gate") or {}
+    if eg.get("status") in ("PAUSED", "STATIC_ONLY"):
+        not_run.append(f"build/lint/test gates (reason: execution gate {eg['status']} — {eg.get('reason') or 'skipped'})")
     if receipt.get("detected_risk_tier") == "CRITICAL" and receipt.get("security_surfaces"):
         surfs = ", ".join(str(s) for s in receipt["security_surfaces"])
         not_run.append(f"security adversarial probes (reason: CRITICAL surface(s): {surfs} — record results in Security Probes:)")

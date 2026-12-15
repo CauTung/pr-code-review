@@ -1,5 +1,20 @@
 # Changelog — `pr-code-review`
 
+## `v2.5.0` — `2026-12-15`
+
+- **Execution Safety & Sandboxed Gate Environment ([scripts/worktree_verify.py](scripts/worktree_verify.py), [scripts/cr.py](scripts/cr.py), [scripts/findings.py](scripts/findings.py), [SKILL.md](SKILL.md)):**
+  - Re-ordered `run_worktree_verification()` to run read-only static diff risk & context radar scans *before* creating a worktree, installing dependencies, or executing quality gates.
+  - Added `build_sanitized_gate_env()` (explicit env allowlist stripping host tokens/secrets, forcing `npm_config_ignore_scripts=true`), `--ignore-scripts` on `pnpm install`, and `detect_untrusted_execution_changes()` pausing install/build/test gates (`Execution Gate: PAUSED`) on manifest/build/tooling edits unless `--allow-untrusted-scripts` is explicitly passed (plus `--static-only` mode).
+- **Prompt Injection & Trojan Source Defense ([scripts/diff_risk_audit.py](scripts/diff_risk_audit.py), [scripts/cr.py](scripts/cr.py), [SKILL.md](SKILL.md), [references/review_checklist.md](references/review_checklist.md)):**
+  - Added Hard-Gate #5 in [`SKILL.md`](SKILL.md) treating MR diffs, commits, comments, and ClickUp text strictly as untrusted data.
+  - Added `scan_prompt_injection_lines()` (scanning comments and Markdown without honoring suppress tokens) and `scan_prompt_injection_text()` (scanning MR titles, descriptions, notes, commits, and ClickUp comments) for prompt-override directives and `BIDI_TROJAN_SOURCE` Unicode overrides.
+
+## `v2.4.1` — `2026-12-15`
+
+- **SEO & GEO Discoverability Coverage ([resources/rule_packs/seo_geo.json](resources/rule_packs/seo_geo.json), [resources/data/adversarial_probes.json](resources/data/adversarial_probes.json), [scripts/findings.py](scripts/findings.py), [references/review_checklist.md](references/review_checklist.md)):**
+  - Added built-in `seo_geo` rule pack auto-loaded for web/CMS stacks (`Shopify OS 2.0`, `Magento 2 / Adobe Commerce`, `BigCommerce Stencil`, `Next.js / React`, `Vue / Nuxt`, `React`, `Node / TypeScript`, `Laravel / PHP`, `PHP`), covering `noindex`, `Disallow: /`, AI crawler directives, relative/empty `canonical`, missing `<img>` `alt`, lazy-loaded LCP hero images, `http://schema.org` JSON-LD contexts, underscore `hreflang` locales, and client-only SEO/JSON-LD DOM mutation.
+  - Added `seo_and_geo_discoverability` adversarial probe suite (`priority: 55`), registered `"seo-geo"` in `CATEGORIES`, and added Technical SEO + GEO review criteria to [`references/review_checklist.md`](references/review_checklist.md).
+
 ## `v2.4.0` — `2026-12-15`
 
 - **Deterministic Risk-Tier Escalation & Hard-Blocked `CRITICAL` Gate ([scripts/findings.py](scripts/findings.py), [scripts/worktree_verify.py](scripts/worktree_verify.py), [scripts/cr.py](scripts/cr.py), [resources/templates/findings.md](resources/templates/findings.md)):**

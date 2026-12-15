@@ -14,6 +14,7 @@ Portable, zero-hardcoding verification for Merge Requests / Pull Requests:
 from __future__ import annotations
 
 import concurrent.futures
+import fnmatch
 import json
 import os
 from pathlib import Path
@@ -819,7 +820,7 @@ def _prepare_worktree_deps(repo_dir: Path, wt_dir: Path, changed_files: List[str
     if uses_pnpm and pnpm_bin:
         for flag in ("--prefer-offline", "--offline"):
             res = run_cmd(
-                [pnpm_bin, "install", "--frozen-lockfile", flag],
+                [pnpm_bin, "install", "--frozen-lockfile", "--ignore-scripts", flag],
                 cwd=wt_dir,
                 timeout=120,
                 env=env,
@@ -828,6 +829,86 @@ def _prepare_worktree_deps(repo_dir: Path, wt_dir: Path, changed_files: List[str
                 return
 
     _symlink_workspace_node_modules(repo_dir, wt_dir)
+
+
+_SAFE_GATE_ENV_ALLOWLIST = {
+    "path", "home", "user", "logname", "shell", "lang", "lc_all", "lc_ctype", "tz", "term",
+    "tmpdir", "tmp", "temp", "xdg_cache_home", "xdg_config_home", "xdg_data_home",
+    "systemroot", "comspec", "pathext", "windir", "userprofile", "appdata", "localappdata",
+    "homedrive", "homepath", "programfiles", "programfiles(x86)", "processor_architecture",
+    "nvm_dir", "fnm_dir", "volta_home", "asdf_dir", "asdf_data_dir", "pnpm_home", "corepack_home",
+    "gopath", "goroot", "cargo_home", "rustup_home", "virtual_env", "pyenv_root",
+    "java_home", "composer_home", "node_options", "node_env", "force_color", "no_color",
+    "ci", "database_url_test", "test_database_url",
+}
+
+_UNTRUSTED_EXEC_EXACT_BASENAMES = {
+    "package.json", "composer.json", "pyproject.toml", "setup.py", "setup.cfg",
+    "makefile", "gnumakefile", "justfile", "taskfile.yml", "taskfile.yaml",
+    "rakefile", "gemfile", "cargo.toml", "build.gradle", "build.gradle.kts", "pom.xml",
+    ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs", "pnpm-workspace.yaml",
+    "turbo.json", ".gitlab-ci.yml",
+}
+
+_UNTRUSTED_EXEC_BASENAME_GLOBS = (
+    "jest.config.*", "vitest.config.*", "playwright.config.*", "cypress.config.*",
+    "eslint.config.*", ".eslintrc.*", "prettier.config.*", "vite.config.*",
+    "webpack.config.*", "next.config.*", "nuxt.config.*", "babel.config.*",
+    "rollup.config.*", "tsup.config.*", "dockerfile*", "docker-compose*.yml", "docker-compose*.yaml",
+)
+
+_UNTRUSTED_EXEC_PATH_GLOBS = (
+    ".husky/*", "*/.husky/*", ".githooks/*", "*/.githooks/*", ".github/workflows/*", "*/.github/workflows/*",
+)
+
+
+def build_sanitized_gate_env(
+    base_env: Optional[Dict[str, str]] = None,
+    gate_env_overrides: Optional[Dict[str, Any]] = None,
+    node_bin_dir: Optional[Path] = None,
+) -> Dict[str, str]:
+    """Build a scrubbed subprocess environment using an explicit allowlist (strips host tokens/secrets)."""
+    src = base_env if base_env is not None else os.environ
+    env: Dict[str, str] = {}
+    for k, v in src.items():
+        if k.lower() in _SAFE_GATE_ENV_ALLOWLIST and v is not None:
+            env[k] = str(v)
+    env.setdefault("CI", "1")
+    env["npm_config_ignore_scripts"] = "true"
+    for ek, ev in (gate_env_overrides or {}).items():
+        if ek and ev is not None:
+            env[str(ek)] = str(ev)
+    if node_bin_dir:
+        env["PATH"] = f"{node_bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    return env
+
+
+def detect_untrusted_execution_changes(
+    changed_paths: List[str],
+    diff_risk_result: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Detect MR edits to manifests, lifecycle scripts, or build/test configs that execute code during gates."""
+    lifecycle = any(
+        f.get("rule") == "PKG_LIFECYCLE_SCRIPT_ADDED"
+        for f in ((diff_risk_result or {}).get("findings") or [])
+    )
+    triggered_files: List[str] = []
+    for raw_p in changed_paths:
+        norm = raw_p.replace("\\", "/").lstrip("./")
+        low_norm = norm.lower()
+        base = Path(low_norm).name
+        is_hit = (
+            base in _UNTRUSTED_EXEC_EXACT_BASENAMES
+            or any(fnmatch.fnmatch(base, pat) for pat in _UNTRUSTED_EXEC_BASENAME_GLOBS)
+            or any(fnmatch.fnmatch(low_norm, pat) for pat in _UNTRUSTED_EXEC_PATH_GLOBS)
+        )
+        if is_hit and norm not in triggered_files:
+            triggered_files.append(norm)
+    return {
+        "triggered": lifecycle or bool(triggered_files),
+        "triggered_files": triggered_files,
+        "lifecycle_script_detected": lifecycle,
+    }
 
 
 _SAFE_TEST_ENV_NAME_RE = re.compile(r"^\.env\.(?:test|local)(?:\.[A-Za-z0-9_-]+)?$")
@@ -889,14 +970,16 @@ def run_worktree_verification(
     skip_tests: bool = False,
     receipt_path: Optional[Path] = None,
     declared_file_scope: Optional[List[str]] = None,
+    static_only: bool = False,
+    allow_untrusted_scripts: bool = False,
 ) -> Dict[str, Any]:
     """
     Execute complete isolated verification on `head_sha` vs `base_ref`:
     1. Mergeability (`git merge-tree`)
     2. Diff stats & optional round delta (`since_sha..head_sha`)
     3. Staging blacklist, secret & optional identity leak scan
-    4. Optional sibling `process-task` diff risk scan (`audit_diff_quality.py`)
-    5. Stack-detected & targeted quality commands IN PARALLEL inside an ephemeral detached worktree
+    4. Pre-flight static diff risk scan & cross-feature context radar (before any MR code executes)
+    5. Untrusted manifest/script safety gate + stack-detected & targeted quality commands in detached worktree
     """
     t0 = time.time()
     review_cfg = resolve_review_settings(repo_dir)
@@ -908,75 +991,106 @@ def run_worktree_verification(
         f["path"] for f in diff_info["files"] if not str(f.get("status", "")).startswith("D")
     ]
 
-    wt_prefix = f"cr-wt-{repo_dir.name}-mr{iid or 'x'}-"
-    wt_dir = Path(tempfile.mkdtemp(prefix=wt_prefix))
-    wt_dir.rmdir()
-
-    quality_results: List[Dict[str, Any]] = []
+    detected_stacks = detect_repo_stack(repo_dir)
     diff_risk_result: Optional[Dict[str, Any]] = None
+    context_radar_result: Optional[Dict[str, Any]] = None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pre_pool:
+        dr_future = pre_pool.submit(scan_diff_risks, repo_dir, base_ref, head_sha, detected_stacks, review_cfg)
+        cr_future = pre_pool.submit(scan_context_radar, repo_dir, base_ref, head_sha, changed_paths)
+        diff_risk_result = dr_future.result()
+        context_radar_result = cr_future.result()
+
+    untrusted_exec = detect_untrusted_execution_changes(changed_paths, diff_risk_result)
+    quality_results: List[Dict[str, Any]] = []
     node_bin_dir: Optional[Path] = None
 
-    try:
-        add_res = run_cmd(
-            ["git", "worktree", "add", "--detach", str(wt_dir), head_sha],
-            cwd=repo_dir,
-            timeout=30,
-        )
-        if add_res.returncode != 0:
-            raise RuntimeError(f"git worktree add failed: {add_res.stderr.strip()}")
+    if static_only:
+        execution_gate: Dict[str, Any] = {
+            "status": "STATIC_ONLY",
+            "reason": "Skipped install/build/test gates via --static-only.",
+            "triggered_files": untrusted_exec["triggered_files"],
+            "lifecycle_script_detected": untrusted_exec["lifecycle_script_detected"],
+            "env_scrubbed": True,
+            "ignore_scripts": True,
+        }
+    elif untrusted_exec["triggered"] and not allow_untrusted_scripts and not explicit_cmds:
+        files_preview = ", ".join(untrusted_exec["triggered_files"][:8]) or "package lifecycle script"
+        execution_gate = {
+            "status": "PAUSED",
+            "reason": (
+                f"MR modifies build/manifest/tooling file(s): {files_preview} — skipped install/build/test "
+                "for reviewer safety. Audit the diff, then re-run with `--allow-untrusted-scripts` if safe."
+            ),
+            "triggered_files": untrusted_exec["triggered_files"],
+            "lifecycle_script_detected": untrusted_exec["lifecycle_script_detected"],
+            "env_scrubbed": True,
+            "ignore_scripts": True,
+        }
+    else:
+        wt_prefix = f"cr-wt-{repo_dir.name}-mr{iid or 'x'}-"
+        wt_dir = Path(tempfile.mkdtemp(prefix=wt_prefix))
+        wt_dir.rmdir()
+        try:
+            add_res = run_cmd(
+                ["git", "worktree", "add", "--detach", str(wt_dir), head_sha],
+                cwd=repo_dir,
+                timeout=30,
+            )
+            if add_res.returncode != 0:
+                raise RuntimeError(f"git worktree add failed: {add_res.stderr.strip()}")
 
-        env = os.environ.copy()
-        env.setdefault("CI", "1")
-        for ek, ev in (review_cfg.get("gate_env_overrides") or {}).items():
-            if ek and ev is not None:
-                env[str(ek)] = str(ev)
-        node_bin_dir = resolve_node_bin_dir(wt_dir)
-        if node_bin_dir:
-            env["PATH"] = f"{node_bin_dir}{os.pathsep}{env.get('PATH', '')}"
+            node_bin_dir = resolve_node_bin_dir(wt_dir)
+            env = build_sanitized_gate_env(
+                gate_env_overrides=review_cfg.get("gate_env_overrides"),
+                node_bin_dir=node_bin_dir,
+            )
 
-        _prepare_worktree_deps(repo_dir, wt_dir, changed_paths, env)
-        _stage_safe_test_env_files(repo_dir, wt_dir, list(review_cfg.get("test_env_files") or []))
+            _prepare_worktree_deps(repo_dir, wt_dir, changed_paths, env)
+            _stage_safe_test_env_files(repo_dir, wt_dir, list(review_cfg.get("test_env_files") or []))
 
-        targeted_specs = [] if (explicit_cmds or skip_tests) else _select_targeted_gates(review_cfg, changed_paths, wt_dir)
-        skip_generic_tests = skip_tests or (bool(targeted_specs) and bool(review_cfg.get("prefer_targeted_tests")))
+            targeted_specs = [] if (explicit_cmds or skip_tests) else _select_targeted_gates(review_cfg, changed_paths, wt_dir)
+            skip_generic_tests = skip_tests or (bool(targeted_specs) and bool(review_cfg.get("prefer_targeted_tests")))
 
-        base_cmds = discover_quality_commands(
-            wt_dir,
-            changed_paths,
-            explicit_cmds=explicit_cmds,
-            skip_tests=skip_generic_tests,
-            base_ref_for_guards=base_ref,
-        )
-        gate_specs: List[Tuple[str, str, Optional[str], Optional[Dict[str, str]]]] = [
-            (lbl, cmd, None, None) for lbl, cmd in base_cmds
-        ] + targeted_specs
+            base_cmds = discover_quality_commands(
+                wt_dir,
+                changed_paths,
+                explicit_cmds=explicit_cmds,
+                skip_tests=skip_generic_tests,
+                base_ref_for_guards=base_ref,
+            )
+            gate_specs: List[Tuple[str, str, Optional[str], Optional[Dict[str, str]]]] = [
+                (lbl, cmd, None, None) for lbl, cmd in base_cmds
+            ] + targeted_specs
 
-        clean_target = base_ref[len("origin/"):] if base_ref.startswith("origin/") else base_ref
-        env["BASE_REF"] = base_ref
-        env["GIT_BASE_REF"] = base_ref
-        env["CI_MERGE_REQUEST_TARGET_BRANCH_NAME"] = clean_target
-        env["GITHUB_BASE_REF"] = clean_target
+            clean_target = base_ref[len("origin/"):] if base_ref.startswith("origin/") else base_ref
+            env["BASE_REF"] = base_ref
+            env["GIT_BASE_REF"] = base_ref
+            env["CI_MERGE_REQUEST_TARGET_BRANCH_NAME"] = clean_target
+            env["GITHUB_BASE_REF"] = clean_target
 
-        # Run diff_risk_scan + context_radar + all independent quality gates concurrently
-        detected_stacks = detect_repo_stack(repo_dir)
-        max_workers = min(6, max(2, len(gate_specs) + 2))
-        context_radar_result: Optional[Dict[str, Any]] = None
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            dr_future = pool.submit(scan_diff_risks, repo_dir, base_ref, head_sha, detected_stacks, review_cfg)
-            cr_future = pool.submit(scan_context_radar, repo_dir, base_ref, head_sha, changed_paths)
-            gate_futures = [
-                pool.submit(_exec_single_gate, lbl, cmd, wt_dir, env, changed_paths, g_cwd, g_env)
-                for lbl, cmd, g_cwd, g_env in gate_specs
-            ]
+            if gate_specs:
+                max_workers = min(6, max(1, len(gate_specs)))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    gate_futures = [
+                        pool.submit(_exec_single_gate, lbl, cmd, wt_dir, env, changed_paths, g_cwd, g_env)
+                        for lbl, cmd, g_cwd, g_env in gate_specs
+                    ]
+                    quality_results = [gf.result() for gf in gate_futures]
+        finally:
+            run_cmd(["git", "worktree", "remove", "--force", str(wt_dir)], cwd=repo_dir, timeout=20)
+            if wt_dir.exists():
+                shutil.rmtree(wt_dir, ignore_errors=True)
+            run_cmd(["git", "worktree", "prune"], cwd=repo_dir, timeout=10)
 
-            diff_risk_result = dr_future.result()
-            context_radar_result = cr_future.result()
-            quality_results = [gf.result() for gf in gate_futures]
-    finally:
-        run_cmd(["git", "worktree", "remove", "--force", str(wt_dir)], cwd=repo_dir, timeout=20)
-        if wt_dir.exists():
-            shutil.rmtree(wt_dir, ignore_errors=True)
-        run_cmd(["git", "worktree", "prune"], cwd=repo_dir, timeout=10)
+        execution_gate = {
+            "status": "RAN",
+            "reason": "",
+            "triggered_files": untrusted_exec["triggered_files"],
+            "lifecycle_script_detected": untrusted_exec["lifecycle_script_detected"],
+            "allow_untrusted_scripts": allow_untrusted_scripts,
+            "env_scrubbed": True,
+            "ignore_scripts": True,
+        }
 
     all_quality_pass = all(r["passed"] for r in quality_results)
 
@@ -1029,6 +1143,8 @@ def run_worktree_verification(
 
     diff_risk_pass = bool(diff_risk_result["passed"]) if diff_risk_result else True
     overall_pass = bool(merge_info["clean"] and hygiene_info["passed"] and diff_risk_pass and all_quality_pass)
+    if execution_gate.get("status") == "PAUSED":
+        overall_pass = False
 
     receipt = {
         "overall_pass": overall_pass,
@@ -1041,6 +1157,7 @@ def run_worktree_verification(
         "ui_affecting": ui_affecting,
         "ui_files": ui_files[:20],
         **risk_info,
+        "execution_gate": execution_gate,
         "mergeability": merge_info,
         "diff": diff_info,
         "hygiene": hygiene_info,
