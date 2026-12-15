@@ -1,7 +1,7 @@
 ---
 name: pr-code-review
 description: >-
-  Use when the user asks to review an incoming GitLab Merge Request (MR), GitHub Pull Request (PR), or Bitbucket PR as a Reviewer / Tech Lead / Project Lead, re-review updated commits ("dev đã sửa, check lại"), post concise review comments, approve and merge MRs/PRs without deleting source branches, or update ClickUp status (internal reviewed/merged) and PM scope/ET notes via task-sync. Distinct from requesting-code-review (dev self-audit before opening a PR) and receiving-code-review (dev responding to review feedback).
+  Use when the user asks to review an incoming GitLab Merge Request (MR), GitHub Pull Request (PR), or Bitbucket PR as a Reviewer / Tech Lead / Project Lead, re-review updated commits ("review MR", "review PR", "duyệt merge code", "dev đã sửa, check lại"), post concise review comments, approve and merge MRs/PRs without deleting source branches, or update ClickUp status (internal reviewed/merged) and PM scope/ET notes via task-sync.
 ---
 
 # PR / MR Code Review & Merge Orchestrator (`pr-code-review`)
@@ -29,7 +29,7 @@ Portable, stack-agnostic Senior Tech Lead Code Review workflow powered by [`scri
 | `MEDIUM` | Bounded feature, UI, CRM, or API change without money, auth, or migration invariants | Full modified files + AC + sibling audit + state-transition walkthrough + canonical `findings.md` |
 | `CRITICAL` | Execution logic, state invariants, or contracts for Money/Payments, AuthN/AuthZ/RBAC/Secrets, Transactional Order/Inventory writes, DB migrations, or Breaking Core APIs | Audit every caller, transaction, idempotency guard, race condition, deploy/rollback order, and canonical `findings.md` |
 
-- **Post-Diff Tier Re-Confirmation**: Initial triage is provisional. Re-confirm the tier after reading the diff — promote immediately if hidden logic, state mutation, or contract changes appear. If a `LOW` PR touches any execution or state logic, exit Fast-Track and switch to the full `MEDIUM`/`CRITICAL` workflow.
+- **Post-Diff Tier Re-Confirmation**: Initial triage is provisional; `$CR review` emits `Risk Tier:` (`detected_risk_tier`) and `fast_track=BLOCKED` whenever security surfaces (`auth`, `payments`, `storage`, `migrations`, `iac_edge`, `sanitizer`, `rate_limit`) or `critical_path_patterns` match. Never use `LOW` Fast-Track when `Risk Tier: CRITICAL` — `--findings` and concrete `Security Probes:` evidence are hard-enforced before `APPROVED`/`ship`.
 
 ### 2. Engineering Judgment & Production Readiness
 
@@ -70,13 +70,13 @@ $CR ship <MR_URL> --channel <auto|gitlab|clickup|both|none> [--gitlab-file FILE 
 ## Streamlined 5-Step Workflow
 
 1. **AC Alignment, Context & Machine Verify**:
-   - **Problem Alignment First**: Read repo-local + workspace-parent `AGENTS.md` / `CLAUDE.md` / `tasks/CONSTRAINTS.md`, `<task_dir>/00_clickup_ticket.md`, and matching stack lens(es) in [`platform_lenses.md`](references/platform_lenses.md) (applying `config/local.json` overrides). Verify first that the PR solves the ticket's Acceptance Criteria — if the approach misunderstands the requirement, stop line-by-line review and align on direction immediately.
+   - **Problem Alignment First**: Read repo-local + workspace-parent `AGENTS.md` / `CLAUDE.md` / `tasks/CONSTRAINTS.md` / `tasks/review-policy.json` (`.cr.json`), `<task_dir>/00_clickup_ticket.md`, and matching stack lens(es) in [`platform_lenses.md`](references/platform_lenses.md) (applying `config/local.json` overrides). Verify first that the PR solves the ticket's Acceptance Criteria — if the approach misunderstands the requirement, stop line-by-line review and align on direction immediately.
    - **Diff & Tier Confirmation**: Use `$CR review <URL> [URL2 ...]` and `$CR diff <URL> --no-fetch` instead of manual git/browser loops (fall back to `gitlab-login` or `browser` only if `AUTH_REQUIRED` persists after `gitlab-sync-chrome`), then re-confirm the risk tier from actual changed code.
    - **Full-Read, Size & Criticality Gates**:
      - For `MEDIUM` / `CRITICAL`, inspect full modified files and `origin/<target>` siblings alongside `$CR diff` (never judge isolated `+/-` hunks alone).
      - If `>20` non-LOW files: evaluate first whether unrelated changes should be split into smaller MRs before reading everything.
      - If `CRITICAL` or a cohesive large PR: read every modified service, domain, dialog, and test file in full, and audit test setup for mocked or backdated assertions.
-   - **Evidence & Probes**: For DB/migration/API changes, run targeted tests against the **local test DB only** (`DATABASE_URL_TEST`) and check `origin/<target>` for pre-existing failures. Cite the verification method (test name, probe input, or full file read) for every "OK/verified" claim, run `>=1` adversarial bypass probe on security-sensitive surfaces (using `Adversarial Probes` surfaced by `$CR review`), and audit against **`requesting-code-review`** (§4) and [`review_checklist.md`](references/review_checklist.md).
+   - **Evidence & Probes**: For DB/migration/API changes, run targeted tests against the **local test DB only** (`DATABASE_URL_TEST`) and check `origin/<target>` for pre-existing failures. Cite the verification method (test name, probe input, or full file read) for every "OK/verified" claim, execute `Adversarial Probes` and the **CRITICAL Security Walkthrough** in [`review_checklist.md`](references/review_checklist.md) (record concrete inputs/outcomes in `Security Probes:`), and audit removed controls, tests, and dependencies.
 
 2. **Findings, Trade-Offs & Channel Drafts**:
    - **`LOW` Fast-Track**: When confirmed `LOW` after diff inspection and quality gates pass, skip `mr<IID>_r<N>.findings.md` and 3-bucket `Verification` overhead — draft a concise GitLab comment and/or ClickUp draft directly (retaining the `Runtime:` line if `UI Affecting: YES`), validate via plain `--dry-run` (no `--findings`), and pause at Hard-Gate #1.
@@ -109,4 +109,4 @@ $CR ship <MR_URL> --channel <auto|gitlab|clickup|both|none> [--gitlab-file FILE 
 - [`references/review_checklist.md`](references/review_checklist.md) — Sibling audit, state-transition walkthrough, Merge-Blocking Test criteria, 3-bucket evidence matrix, recurring taxonomy, and Dev Bug vs Spec Gap rules.
 - [`references/comment_templates.md`](references/comment_templates.md) — Canonical `findings.md` SSOT workflow, channel de-duplication, Verdict-first Templates A–E, and 4-line finding shape.
 - [`resources/README.md`](resources/README.md) — Built-in stack `rule_packs/*.json`, SSOT `templates/*.md`, and `data/adversarial_probes.json`.
-- [`config/local.example.json`](config/local.example.json) — Machine-local paths, `forbidden_identity_terms`, and `review` knobs (`comment_language`, `clickup_max_lines`, `must_fix_soft_cap`, `ui_path_patterns`, `builtin_rule_packs`, `risk_rule_packs`).
+- [`config/local.example.json`](config/local.example.json) — Machine-local paths, `forbidden_identity_terms`, and `review` knobs (`comment_language`, `security_profile`, `critical_path_patterns`, `targeted_gates`, `risk_rule_packs`, plus per-repo `.cr.json` / `tasks/review-policy.json`).

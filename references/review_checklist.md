@@ -1,9 +1,11 @@
 # Lead Code Review Checklist & Triage Matrix (`references/review_checklist.md`)
 
-**Single Source of Truth (Core Engineering Audit)**:
-For the 6 core engineering pillars — **Security/AuthZ/XSS/Injection**, **Infinite & Re-render Loops**, **N+1 / $O(n^2)$ Complexity & Unbounded Loads**, **Resource Lifecycle**, **Error Handling/Transactions/Concurrency**, and **Correctness/Edge Cases** — read and apply **`requesting-code-review`** (`SKILL.md` Section 4: *Code Quality & Security Audit Checklist*) directly instead of duplicating it here.
-
-This reference adds **only** the Lead / Reviewer-specific lenses on top of `requesting-code-review`:
+## 0. Core Engineering Audit Pillars (Mandatory on Every Modified File)
+- **Security & AuthZ/Sinks**: Enforce server-side AuthN/AuthZ/IDOR ownership checks (never trust client `user_id`/`role`/`price`/`tenant_id`); parameterized queries (no SQLi/NoSQLi); escaped templates (flag raw `innerHTML`/`dangerouslySetInnerHTML`/`{!! !!}`/`v-html`); SSRF/path-traversal/mass-assignment guards; zero leaked secrets or PII.
+- **Loops, Complexity & Query Performance**: Provable termination bounds on loops/recursion and reactive hooks (`useEffect`/`watch`); zero N+1 DB queries or sequential HTTP calls inside loops; no nested $O(n^2)$ over unbounded sets or `SELECT *`/`findAll()` without pagination/`LIMIT`.
+- **Resource & Memory Safety**: Explicit cleanup for event listeners, timers, observers, streams, subscriptions, and DB handles; guard async callbacks against stale/unmounted updates.
+- **Error Handling, Transactions & Concurrency**: No silent `catch {}` swallowing; atomic DB transactions for multi-step writes; idempotency/locking for concurrent mutations or webhook retries.
+- **Correctness, Hygiene & Edge Cases**: Inspect full surrounding context + callers; handle `null`/`undefined`, `0` items, `page 2+`, timezones; zero hardcoded copy/magic numbers, fabricated defaults, or leftover debug code (`console.log`/`debugger`/`dd(`).
 
 ---
 
@@ -25,6 +27,14 @@ Before approving, mentally simulate real user and runtime transitions instead of
 - **Failure, Latency & Edge States**: Slow/failed secondary fetches (never block primary results behind secondary count calls), autoplay blocked or buffering (keep poster visible until `playing` fires), count mismatch between list & metadata, empty (`0`), single-item (`1`), and orphan/null data states.
 - **Input & Breakpoint Modes**: Pointer (`hover: hover and pointer: fine`) vs Touch (`hover: none`), keyboard-only navigation (`:focus-visible` never stripped without replacement), mobile horizontal overflow (`overflow-x: clip` at `320px–375px`), scroll-lock vs sticky headers, `[hidden]` specificity (`:not([hidden])` against `display: grid/flex`), intermediate desktop widths (`750px–1366px`), and `>= 44x44px` mobile touch targets.
 - **Opt-In Web Standards & LCP Audits** *(only when triggered — skip on routine PRs to save time/tokens)*: Consult `modern-web-guidance` only if a PR introduces new web platform APIs, modern CSS features, or heavy polyfills/fallbacks; consult `debug-optimize-lcp` only when reviewing LCP/CWV optimization PRs.
+
+## 2b. Mandatory `CRITICAL` Security & Anti-Fraud Walkthrough
+Whenever `Risk Tier: CRITICAL` is triggered (Auth, Payments/Money, Storage/Uploads, Migrations, IaC/Edge/CORS/Headers, Sanitizers, Rate-Limit/Crypto, Workers), walk through ALL 5 gates below and record concrete test/probe outcomes under `Security Probes:` in `findings.md`:
+1. **4-Actor AuthZ Matrix**: Verify every touched endpoint/handler against (a) Anonymous (`401`), (b) Wrong Role (`403` before body validation), (c) Other Owner (`404` non-enumerating), and (d) Locked, Suspended, or Former Owner (`403`/`409`). Confirm route policy registration and `disableCookieCache: true` / `input: false` on sensitive fields.
+2. **Money, Ledger & State Invariants**: Verify single authoritative status writer (signed webhook/IPN only for payments), row/advisory locks taken *before* balance/slot/quota reads, integer/decimal currency math, and a shared hold/dispute predicate across every release/payout path.
+3. **Allowlist Serialization & Error Redaction**: Verify redacted/public DTOs use explicit output schemas or allowlists (never `{ ...entity }` spread) and error handlers/loggers never emit PII, credentials, SQL parameters, or signed URLs.
+4. **Multi-Runtime / Worker / Cron Isolation**: Verify background jobs/cron/edge functions do not pull in web-login secrets at module init, enforce idempotent retries, and do not trust client-spoofable headers (`X-Forwarded-For`) over verified gateway/proxy IPs.
+5. **Control-Relaxation / Anti-Fraud Regression Gate**: If a PR or ADR weakens an existing check, drops an audit trail, adds auto-approval, skips validation when optional fields are omitted, or moves enforcement client-side, flag the regression explicitly for Tech Lead / PO sign-off before approving.
 
 ## 3. Repository Boundaries, Staging Hygiene & Multi-PR Ordering
 - **Core / Vendor Modification Rules**: Enforce all repository-specific boundaries declared in `AGENTS.md` (e.g. insertion-only vendor hooks, delta ledgers, naming prefixes, zero-hardcoding/i18n).

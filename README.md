@@ -21,7 +21,7 @@ Portable, stack-agnostic Senior Tech Lead PR/MR code review & merge skill powere
 
 ## Machine Config & Auth (1-Time Setup)
 
-1. *(Optional)* Copy `config/local.example.json` to gitignored `config/local.json` (or set `CR_WORKSPACES_ROOTS`, `TASK_SYNC_ROOT`, `CR_CREDENTIALS_DIR`, `CR_DEFAULT_GITLAB_URL`).
+1. *(Optional)* Copy `config/local.example.json` to gitignored `config/local.json` (or set `CR_WORKSPACES_ROOTS`, `TASK_SYNC_ROOT`, `CR_CREDENTIALS_DIR`, `CR_DEFAULT_GITLAB_URL`), and optionally add `.cr.json` or `tasks/review-policy.json` in a repository/workspace for strict security profiles and targeted gates.
 2. Authenticate GitLab once via Chrome sync or dedicated Chromium profile:
    ```bash
    python3 scripts/cr.py gitlab-sync-chrome

@@ -233,6 +233,38 @@ DEFAULT_UI_PATH_PATTERNS: List[str] = [
     "*.phtml", "*.astro", "*/templates/*", "*/components/*", "*/views/*",
 ]
 
+DEFAULT_CRITICAL_PATH_PATTERNS: List[str] = [
+    "**/auth/**",
+    "**/guards/**",
+    "**/policy/**",
+    "**/policies/**",
+    "**/route-policies*",
+    "**/payments/**",
+    "**/payment/**",
+    "**/billing/**",
+    "**/checkout/**",
+    "**/webhook*",
+    "**/withdraw*",
+    "**/payout*",
+    "**/ledger/**",
+    "**/storage/**",
+    "**/upload*",
+    "**/migrations/**",
+    "*.sql",
+    "**/sst.config.*",
+    "**/infra/**",
+    "**/wrangler.*",
+    "**/cloudflare/**",
+    "**/next.config.*",
+    "**/sanitize*",
+    "**/content/src/html*",
+    "**/crypto*",
+    "**/rate-limit*",
+    "**/rate_limit*",
+    "**/.gitlab-ci.yml",
+    "**/.github/workflows/**",
+]
+
 REVIEW_SETTING_DEFAULTS: Dict[str, object] = {
     "comment_language": "",
     "clickup_max_lines": 15,
@@ -244,31 +276,132 @@ REVIEW_SETTING_DEFAULTS: Dict[str, object] = {
     "generated_artifact_patterns": [],
     "production_origins": [],
     "risk_rule_packs": [],
+    "security_profile": "standard",
+    "critical_path_patterns": DEFAULT_CRITICAL_PATH_PATTERNS,
+    "targeted_gates": [],
+    "prefer_targeted_tests": False,
+    "test_env_files": [],
+    "gate_env_overrides": {},
 }
 
 
-def resolve_review_settings() -> Dict[str, object]:
+def find_repo_review_policy_file(repo_dir: Optional[Path] = None) -> Optional[Path]:
+    """Locate optional per-repo or workspace-parent review policy JSON (`.cr.json` or `tasks/review-policy.json`)."""
+    if not repo_dir:
+        return None
+    base = Path(repo_dir).expanduser().resolve()
+    candidates = [
+        base / ".cr.json",
+        base / "tasks" / "review-policy.json",
+    ]
+    if base.parent != base:
+        candidates.append(base.parent / "tasks" / "review-policy.json")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def load_repo_review_policy(repo_dir: Optional[Path] = None) -> Dict[str, object]:
+    """Load optional per-repo/workspace review policy JSON (supports `{\"review\": {...}}` or direct keys)."""
+    policy_file = find_repo_review_policy_file(repo_dir)
+    if not policy_file:
+        return {}
+    try:
+        data = json.loads(policy_file.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    nested = data.get("review")
+    return nested if isinstance(nested, dict) else data
+
+
+def _merge_rule_packs(local_packs: object, repo_packs: object) -> List[object]:
+    """Merge rule pack dicts by `id` (repo overrides local on same id while preserving order)."""
+    merged: Dict[str, object] = {}
+    order: List[str] = []
+    anon_idx = 0
+    for pack in list(local_packs if isinstance(local_packs, list) else []) + list(
+        repo_packs if isinstance(repo_packs, list) else []
+    ):
+        if isinstance(pack, dict) and pack.get("id"):
+            rid = str(pack["id"])
+        else:
+            rid = f"__anon_{anon_idx}"
+            anon_idx += 1
+        if rid not in merged:
+            order.append(rid)
+        merged[rid] = pack
+    return [merged[k] for k in order]
+
+
+def resolve_review_settings(repo_dir: Optional[Path] = None) -> Dict[str, object]:
     """
-    Merge reviewer policy knobs from `config/local.json` (key `review`) over generic defaults.
+    Merge reviewer policy knobs from `config/local.json` and optional repo/workspace policy
+    (`.cr.json` / `tasks/review-policy.json`) over generic defaults.
     Env overrides: `CR_COMMENT_LANGUAGE`, `CR_CLICKUP_MAX_LINES`, `CR_MUST_FIX_SOFT_CAP`.
     """
-    out: Dict[str, object] = {k: (list(v) if isinstance(v, list) else v) for k, v in REVIEW_SETTING_DEFAULTS.items()}
+    out: Dict[str, object] = {
+        k: (list(v) if isinstance(v, list) else (dict(v) if isinstance(v, dict) else v))
+        for k, v in REVIEW_SETTING_DEFAULTS.items()
+    }
     cfg = load_local_config()
-    review_cfg = cfg.get("review") if isinstance(cfg.get("review"), dict) else {}
-    for key, default in REVIEW_SETTING_DEFAULTS.items():
-        if key in review_cfg:  # type: ignore[operator]
-            val = review_cfg[key]  # type: ignore[index]
+    local_review = cfg.get("review") if isinstance(cfg.get("review"), dict) else {}
+    repo_review = load_repo_review_policy(repo_dir)
+
+    for source_cfg in (local_review, repo_review):
+        if not isinstance(source_cfg, dict):
+            continue
+        for key, default in REVIEW_SETTING_DEFAULTS.items():
+            if key not in source_cfg:
+                continue
+            val = source_cfg[key]
             if key == "ui_path_patterns" and isinstance(val, list) and not val:
                 continue
             if key == "builtin_rule_packs" and isinstance(val, (str, list)):
                 out[key] = val.strip() if isinstance(val, str) else val
                 continue
-            if isinstance(default, list) and isinstance(val, list):
+            if key == "critical_path_patterns" and isinstance(val, list):
+                if val:
+                    cur = list(out.get(key) or [])  # type: ignore[arg-type]
+                    for item in val:
+                        s = str(item).strip()
+                        if s and s not in cur:
+                            cur.append(s)
+                    out[key] = cur
+                continue
+            if key == "risk_rule_packs" and isinstance(val, list):
+                out[key] = _merge_rule_packs(out.get(key), val)
+                continue
+            if key in ("generated_artifact_patterns", "production_origins", "targeted_gates", "test_env_files") and isinstance(val, list):
+                cur = list(out.get(key) or [])  # type: ignore[arg-type]
+                for item in val:
+                    if item not in cur:
+                        cur.append(item)
+                out[key] = cur
+                continue
+            if key == "gate_env_overrides" and isinstance(val, dict):
+                merged_env = dict(out.get(key) or {})  # type: ignore[arg-type]
+                for ek, ev in val.items():
+                    if ek and ev is not None:
+                        merged_env[str(ek)] = str(ev)
+                out[key] = merged_env
+                continue
+            if key == "security_profile" and isinstance(val, str):
+                prof = val.strip().lower()
+                if prof in ("standard", "strict"):
+                    out[key] = prof
+                continue
+            if isinstance(default, bool) and isinstance(val, bool):
+                out[key] = val
+            elif isinstance(default, list) and isinstance(val, list):
                 out[key] = val
             elif isinstance(default, int) and isinstance(val, (int, float)) and not isinstance(val, bool):
                 out[key] = int(val)
             elif isinstance(default, str) and isinstance(val, str):
                 out[key] = val.strip()
+
     for env_key, key in (
         ("CR_COMMENT_LANGUAGE", "comment_language"),
         ("CR_CLICKUP_MAX_LINES", "clickup_max_lines"),

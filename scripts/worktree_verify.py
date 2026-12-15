@@ -26,9 +26,15 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from context_radar import scan_context_radar
-from diff_risk_audit import detect_scope_drift, extract_added_hunks, scan_diff_risks
+from diff_risk_audit import (
+    _path_matches,
+    detect_scope_drift,
+    extract_diff_hunks,
+    scan_diff_risks,
+)
 from env_paths import resolve_forbidden_identity_terms, resolve_process_task_root, resolve_review_settings
 from findings import (
+    classify_risk_surfaces,
     detect_ui_files,
     mask_obj,
     mask_secrets,
@@ -220,8 +226,18 @@ IDENTITY_ALLOWED_FILES_RE = re.compile(
 )
 
 SECRET_LINE_RE = re.compile(
-    r"(?:glpat-[A-Za-z0-9_\-]{20,}|ghp_[A-Za-z0-9]{30,}|shpat_[a-fA-F0-9]{32}|sk_live_[A-Za-z0-9]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)"
+    r"(?:"
+    r"glpat-[A-Za-z0-9_\-]{20,}"
+    r"|gh[pousr]_[A-Za-z0-9]{30,}"
+    r"|shp(?:at|ca|pa|ss)_[A-Za-z0-9]{32,}"
+    r"|sk_(?:live|test)_[A-Za-z0-9]{20,}"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
+    r"|\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss)://[^:\s/@\"']+:[^@\s/\"']{8,}@(?!localhost\b|127\.0\.0\.1\b|postgres\b|db\b|host\b|example\.)"
+    r"|\b[A-Z0-9_]*(?:HASH_SECRET|AUTH_SECRET|ENCRYPTION_KEY|JWT_SECRET|API_SECRET|AWS_SECRET_ACCESS_KEY|SMTP_PASSWORD)\s*[:=]\s*['\"](?!change|example|dummy|test|placeholder|replace|your[_-]|xxx|0{8,})[A-Za-z0-9+/=_\-]{16,}['\"]"
+    r")"
 )
+ENV_EXAMPLE_PATH_RE = re.compile(r"\.env(?:\.[A-Za-z0-9_-]+)?\.(?:example|sample|template)$", re.IGNORECASE)
 
 
 def run_cmd(
@@ -474,7 +490,7 @@ def scan_hygiene_and_secrets(repo_dir: Path, base_ref: str, head_sha: str, files
         p = f["path"]
         norm_p = p.replace("\\", "/")
         if any(norm_p.startswith(pref) for pref in BLACKLIST_PREFIXES) or BLACKLIST_EXACT_OR_GLOB.search(norm_p):
-            if not norm_p.endswith((".env.example", ".env.sample", ".env.template")):
+            if not ENV_EXAMPLE_PATH_RE.search(norm_p):
                 blacklist_hits.append(p)
         if norm_p.lower().endswith(ARCHIVE_MEDIA_EXTS):
             warnings.append(f"Large/archive binary file in PR: `{p}` (verify scope)")
@@ -688,8 +704,16 @@ def _exec_single_gate(
     wt_dir: Path,
     env: dict,
     changed_paths: Optional[List[str]] = None,
+    gate_cwd: Optional[str] = None,
+    gate_env: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     c_start = time.time()
+    exec_cwd = (wt_dir / gate_cwd).resolve() if gate_cwd else wt_dir
+    if not str(exec_cwd).startswith(str(wt_dir.resolve())):
+        exec_cwd = wt_dir
+    exec_env = env
+    if gate_env:
+        exec_env = {**env, **{str(k): str(v) for k, v in gate_env.items() if k and v is not None}}
     bash_bin = shutil.which("bash")
     if bash_bin:
         run_args: Any = [bash_bin, "-c", shell_cmd]
@@ -702,11 +726,11 @@ def _exec_single_gate(
         use_shell = False
     proc = subprocess.run(
         run_args,
-        cwd=str(wt_dir),
+        cwd=str(exec_cwd),
         capture_output=True,
         text=True,
         timeout=180,
-        env=env,
+        env=exec_env,
         shell=use_shell,
     )
     combined = (proc.stdout + "\n" + proc.stderr).strip()
@@ -806,6 +830,55 @@ def _prepare_worktree_deps(repo_dir: Path, wt_dir: Path, changed_files: List[str
     _symlink_workspace_node_modules(repo_dir, wt_dir)
 
 
+_SAFE_TEST_ENV_NAME_RE = re.compile(r"^\.env\.(?:test|local)(?:\.[A-Za-z0-9_-]+)?$")
+
+
+def _stage_safe_test_env_files(repo_dir: Path, wt_dir: Path, test_env_files: List[object]) -> None:
+    """Copy explicitly configured local/test env files into detached worktree (never bare `.env` or prod)."""
+    for raw_rel in test_env_files or []:
+        rel_str = str(raw_rel or "").replace("\\", "/").strip()
+        if not rel_str or rel_str.startswith("/") or ".." in Path(rel_str).parts:
+            continue
+        base = Path(rel_str).name
+        if not _SAFE_TEST_ENV_NAME_RE.match(base) or any(tok in rel_str.lower() for tok in ("prod", "live", "staging")):
+            continue
+        src = repo_dir / rel_str
+        dst = wt_dir / rel_str
+        if src.is_file() and not dst.exists():
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+            except Exception:
+                pass
+
+
+def _select_targeted_gates(
+    review_cfg: Dict[str, Any],
+    changed_paths: List[str],
+    wt_dir: Path,
+) -> List[Tuple[str, str, Optional[str], Optional[Dict[str, str]]]]:
+    out: List[Tuple[str, str, Optional[str], Optional[Dict[str, str]]]] = []
+    for idx, entry in enumerate(review_cfg.get("targeted_gates") or []):
+        if not isinstance(entry, dict):
+            continue
+        cmd = str(entry.get("command") or "").strip()
+        if not cmd:
+            continue
+        globs = entry.get("path_glob") or []
+        if isinstance(globs, str):
+            globs = [globs]
+        globs = [str(g).strip() for g in globs if str(g).strip()]
+        if globs and not any(_path_matches(cp, globs) for cp in changed_paths):
+            continue
+        cwd_rel = str(entry.get("cwd") or "").strip() or None
+        if cwd_rel and not (wt_dir / cwd_rel).is_dir():
+            continue
+        g_env = entry.get("env") if isinstance(entry.get("env"), dict) else None
+        name = str(entry.get("name") or f"security_{idx + 1}").strip()
+        out.append((f"targeted:{name}", cmd, cwd_rel, g_env))
+    return out
+
+
 def run_worktree_verification(
     repo_dir: Path,
     head_sha: str,
@@ -823,9 +896,10 @@ def run_worktree_verification(
     2. Diff stats & optional round delta (`since_sha..head_sha`)
     3. Staging blacklist, secret & optional identity leak scan
     4. Optional sibling `process-task` diff risk scan (`audit_diff_quality.py`)
-    5. Stack-detected quality commands IN PARALLEL inside an ephemeral detached worktree
+    5. Stack-detected & targeted quality commands IN PARALLEL inside an ephemeral detached worktree
     """
     t0 = time.time()
+    review_cfg = resolve_review_settings(repo_dir)
     merge_info = check_mergeability(repo_dir, base_ref, head_sha)
     diff_info = collect_diff_summary(repo_dir, base_ref, head_sha, since_sha=since_sha)
     hygiene_info = scan_hygiene_and_secrets(repo_dir, base_ref, head_sha, diff_info["files"])
@@ -853,19 +927,29 @@ def run_worktree_verification(
 
         env = os.environ.copy()
         env.setdefault("CI", "1")
+        for ek, ev in (review_cfg.get("gate_env_overrides") or {}).items():
+            if ek and ev is not None:
+                env[str(ek)] = str(ev)
         node_bin_dir = resolve_node_bin_dir(wt_dir)
         if node_bin_dir:
             env["PATH"] = f"{node_bin_dir}{os.pathsep}{env.get('PATH', '')}"
 
         _prepare_worktree_deps(repo_dir, wt_dir, changed_paths, env)
+        _stage_safe_test_env_files(repo_dir, wt_dir, list(review_cfg.get("test_env_files") or []))
 
-        cmds = discover_quality_commands(
+        targeted_specs = [] if (explicit_cmds or skip_tests) else _select_targeted_gates(review_cfg, changed_paths, wt_dir)
+        skip_generic_tests = skip_tests or (bool(targeted_specs) and bool(review_cfg.get("prefer_targeted_tests")))
+
+        base_cmds = discover_quality_commands(
             wt_dir,
             changed_paths,
             explicit_cmds=explicit_cmds,
-            skip_tests=skip_tests,
+            skip_tests=skip_generic_tests,
             base_ref_for_guards=base_ref,
         )
+        gate_specs: List[Tuple[str, str, Optional[str], Optional[Dict[str, str]]]] = [
+            (lbl, cmd, None, None) for lbl, cmd in base_cmds
+        ] + targeted_specs
 
         clean_target = base_ref[len("origin/"):] if base_ref.startswith("origin/") else base_ref
         env["BASE_REF"] = base_ref
@@ -875,12 +959,15 @@ def run_worktree_verification(
 
         # Run diff_risk_scan + context_radar + all independent quality gates concurrently
         detected_stacks = detect_repo_stack(repo_dir)
-        max_workers = min(6, max(2, len(cmds) + 2))
+        max_workers = min(6, max(2, len(gate_specs) + 2))
         context_radar_result: Optional[Dict[str, Any]] = None
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            dr_future = pool.submit(scan_diff_risks, repo_dir, base_ref, head_sha, detected_stacks)
+            dr_future = pool.submit(scan_diff_risks, repo_dir, base_ref, head_sha, detected_stacks, review_cfg)
             cr_future = pool.submit(scan_context_radar, repo_dir, base_ref, head_sha, changed_paths)
-            gate_futures = [pool.submit(_exec_single_gate, lbl, cmd, wt_dir, env, changed_paths) for lbl, cmd in cmds]
+            gate_futures = [
+                pool.submit(_exec_single_gate, lbl, cmd, wt_dir, env, changed_paths, g_cwd, g_env)
+                for lbl, cmd, g_cwd, g_env in gate_specs
+            ]
 
             diff_risk_result = dr_future.result()
             context_radar_result = cr_future.result()
@@ -893,17 +980,26 @@ def run_worktree_verification(
 
     all_quality_pass = all(r["passed"] for r in quality_results)
 
-    review_cfg = resolve_review_settings()
     ui_files = detect_ui_files(changed_paths, review_cfg.get("ui_path_patterns") or [])  # type: ignore[arg-type]
     ui_affecting = bool(ui_files)
 
     added_blob = ""
+    removed_blob = ""
     try:
-        added_hunks = extract_added_hunks(repo_dir, base_ref, head_sha)
+        added_hunks, removed_hunks = extract_diff_hunks(repo_dir, base_ref, head_sha)
         added_blob = "\n".join(txt for lines in added_hunks.values() for _, txt in lines)
+        removed_blob = "\n".join(txt for lines in removed_hunks.values() for _, txt in lines)
     except Exception:
         added_blob = ""
+        removed_blob = ""
     adversarial_probes = select_adversarial_probes(changed_paths, added_blob)
+    risk_info = classify_risk_surfaces(
+        changed_paths,
+        added_blob=added_blob,
+        removed_blob=removed_blob,
+        critical_path_patterns=review_cfg.get("critical_path_patterns"),  # type: ignore[arg-type]
+        security_profile=str(review_cfg.get("security_profile") or "standard"),
+    )
 
     if declared_file_scope:
         drift_paths = detect_scope_drift(changed_paths, declared_file_scope)
@@ -944,6 +1040,7 @@ def run_worktree_verification(
         "node_bin_dir": str(node_bin_dir) if node_bin_dir else None,
         "ui_affecting": ui_affecting,
         "ui_files": ui_files[:20],
+        **risk_info,
         "mergeability": merge_info,
         "diff": diff_info,
         "hygiene": hygiene_info,

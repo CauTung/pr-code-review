@@ -432,10 +432,12 @@ def _print_intake_summary(p: Dict[str, Any]) -> None:
     print(f"Project Docs  : {', '.join(ctx['instruction_files']) or 'none'}")
     if ctx.get("constraints_file"):
         print(f"Constraints   : {ctx['constraints_file']}")
+    if ctx.get("review_policy_file"):
+        print(f"Review Policy : {ctx['review_policy_file']}")
     if ctx.get("preferred_review_channel"):
         print(f"Review Channel: {ctx['preferred_review_channel']} (from CONSTRAINTS.md)")
-    for rule in (ctx.get("constraints_rules") or [])[:3]:
-        print(f"Constraint    : {rule[:160]}")
+    for rule in (ctx.get("constraints_rules") or [])[:10]:
+        print(f"Constraint    : {rule[:180]}")
     if ctx.get("matched_specs"):
         print(f"Matched Specs : {', '.join(ctx['matched_specs'][:5])}")
     if p.get("prior_findings"):
@@ -653,6 +655,10 @@ def _print_verify_summary(r: Dict[str, Any], compact_files: bool = False) -> Non
     print(f"Repo / Refs   : {r['repo_dir']} | {r['short_sha']} -> {r['base_ref']}")
     ui_files = r.get("ui_files") or []
     print(f"UI Affecting  : {'YES (' + str(len(ui_files)) + ' file(s): ' + ', '.join(ui_files[:5]) + ')' if r.get('ui_affecting') else 'NO'}")
+    if r.get("detected_risk_tier"):
+        surfs = ", ".join(r.get("security_surfaces") or []) or "none"
+        ft = "allowed" if r.get("fast_track_allowed") else "BLOCKED"
+        print(f"Risk Tier     : {r['detected_risk_tier']} (surfaces: {surfs} | fast_track={ft})")
     print(f"Mergeability  : {'CLEAN (0 conflicts)' if m['clean'] else 'CONFLICTS: ' + '; '.join(m['conflicts'])}")
     print(f"Diff Summary  : {diff['file_count']} files (+{diff['added_lines']} / -{diff['deleted_lines']})")
     if diff.get("round_delta"):
@@ -709,9 +715,9 @@ def _print_verify_summary(r: Dict[str, Any], compact_files: bool = False) -> Non
                 print(f"  - [{h_item['category']}] {h_item['file']}:{h_item['line']} — {h_item['detail']}")
     if r.get("adversarial_probes"):
         print("Adversarial Probes:")
-        for grp in r["adversarial_probes"][:4]:
+        for grp in r["adversarial_probes"][:6]:
             print(f"  - [{grp['id']}] {grp['surface']}:")
-            for p_txt in (grp.get("probes") or [])[:2]:
+            for p_txt in (grp.get("probes") or [])[:3]:
                 print(f"      * {p_txt}")
     if compact_files and diff.get("files"):
         src_files = [f for f in diff["files"] if not is_generated_path(f["path"])]
@@ -790,7 +796,61 @@ def cmd_gitlab_inspect(args: argparse.Namespace) -> int:
         return 2
 
 
-def _validate_gitlab_against_findings(findings_path: Path, draft_text: str) -> Tuple[List[str], List[str]]:
+def _has_critical_probe_receipt(
+    repo_dir: Optional[Path] = None,
+    task_id: Optional[str] = None,
+    iid: Optional[int] = None,
+    findings_path: Optional[Path] = None,
+) -> bool:
+    """Return True if a stored verification probe receipt for this MR flagged `detected_risk_tier == CRITICAL`."""
+    probe_dirs: List[Path] = []
+    if findings_path:
+        fp = Path(findings_path).expanduser().resolve()
+        # findings live in <task_dir>/evidence/changelog/mr<IID>_r<N>.findings.md
+        probe_dirs.append(fp.parent.parent / ".probes")
+        if iid is None:
+            m = re.match(r"^mr(\d+)_r\d+\.findings\.md$", fp.name)
+            if m:
+                iid = int(m.group(1))
+    if task_id:
+        t_dir = find_task_dir(task_id, repo_dir=repo_dir)
+        if t_dir:
+            probe_dirs.append(t_dir / "evidence" / ".probes")
+    if iid is not None and repo_dir:
+        for base in _collect_known_tasks_roots(repo_dir):
+            if base.is_dir():
+                for cand in base.glob("*/evidence/.probes"):
+                    if cand not in probe_dirs:
+                        probe_dirs.append(cand)
+
+    pat = f"mr_{iid}_verify_*.json" if iid is not None else "*verify_*.json"
+    latest_file: Optional[Path] = None
+    latest_mtime = -1.0
+    for pd in probe_dirs:
+        if not pd.is_dir():
+            continue
+        for pf in pd.glob(pat):
+            try:
+                mt = pf.stat().st_mtime
+            except Exception:
+                continue
+            if mt > latest_mtime:
+                latest_mtime = mt
+                latest_file = pf
+    if not latest_file:
+        return False
+    try:
+        data = json.loads(latest_file.read_text(encoding="utf-8"))
+        return str(data.get("detected_risk_tier") or "").upper() == "CRITICAL"
+    except Exception:
+        return False
+
+
+def _validate_gitlab_against_findings(
+    findings_path: Path,
+    draft_text: str,
+    require_critical_security: bool = False,
+) -> Tuple[List[str], List[str]]:
     doc = load_findings(findings_path)
     prev_doc = None
     if doc.get("iid") and doc.get("round") and int(doc["round"]) > 1:
@@ -802,6 +862,7 @@ def _validate_gitlab_against_findings(findings_path: Path, draft_text: str) -> T
         doc,
         prev_doc=prev_doc,
         must_fix_soft_cap=int(cfg.get("must_fix_soft_cap") or 5),
+        require_critical_security=require_critical_security,
     )
     errs.extend(check_channel_draft(doc, draft_text, channel="gitlab"))
     return errs, warns
@@ -809,13 +870,30 @@ def _validate_gitlab_against_findings(findings_path: Path, draft_text: str) -> T
 
 def cmd_gitlab_comment(args: argparse.Namespace) -> int:
     try:
+        parsed = parse_pr_url(args.mr_url)
+        repo_dir = find_local_repo(parsed) if parsed else None
+        is_critical = _has_critical_probe_receipt(
+            repo_dir=repo_dir,
+            iid=parsed.iid if parsed else None,
+            findings_path=Path(args.findings) if args.findings else None,
+        )
+        if is_critical and not args.findings:
+            print(
+                "[CRITICAL_GATE_BLOCKED] CRITICAL security surface receipt found; `--findings <mr<IID>_r<N>.findings.md>` is mandatory (Fast-Track disallowed).",
+                file=sys.stderr,
+            )
+            return 1
         text = (
             validate_markdown_draft_file(Path(args.file))
             if args.file
             else validate_markdown_text(args.comment_text, source_label="--comment-text")
         )
         if args.findings:
-            errs, warns = _validate_gitlab_against_findings(Path(args.findings), text)
+            errs, warns = _validate_gitlab_against_findings(
+                Path(args.findings),
+                text,
+                require_critical_security=is_critical,
+            )
             for w in warns:
                 print(f"[WARN] {w}", file=sys.stderr)
             if errs:
@@ -922,13 +1000,49 @@ def cmd_ship(args: argparse.Namespace) -> int:
     do_clickup = ch in ("clickup", "both") or (ch == "auto" and bool(args.clickup_file))
 
     findings_path = Path(args.findings) if args.findings else None
+    repo_dir = Path(args.repo).resolve() if args.repo else find_local_repo(parsed)
+    is_critical = _has_critical_probe_receipt(
+        repo_dir=repo_dir,
+        task_id=args.task,
+        iid=parsed.iid,
+        findings_path=findings_path,
+    )
+    if is_critical and not findings_path:
+        print(
+            "[CRITICAL_GATE_BLOCKED] CRITICAL security surface receipt found; `--findings <mr<IID>_r<N>.findings.md>` is mandatory before shipping.",
+            file=sys.stderr,
+        )
+        return 1
+    if is_critical and findings_path:
+        f_doc = load_findings(findings_path)
+        prev_doc = None
+        if f_doc.get("iid") and f_doc.get("round") and int(f_doc["round"]) > 1:
+            prev_p = latest_prior_findings(findings_path.resolve().parent, int(f_doc["iid"]), before_round=int(f_doc["round"]))
+            if prev_p:
+                prev_doc = load_findings(prev_p)
+        ship_cfg = resolve_review_settings(repo_dir)
+        f_errs, f_warns = validate_findings(
+            f_doc,
+            prev_doc=prev_doc,
+            must_fix_soft_cap=int(ship_cfg.get("must_fix_soft_cap") or 5),
+            require_critical_security=True,
+        )
+        for w in f_warns:
+            print(f"[WARN] {w}", file=sys.stderr)
+        if f_errs:
+            print("[CRITICAL_GATE_BLOCKED] Canonical findings validation failed:\n- " + "\n- ".join(f_errs), file=sys.stderr)
+            return 1
     if do_gitlab and findings_path and (args.gitlab_file or args.gitlab_comment_text):
         gl_txt = (
             validate_markdown_draft_file(Path(args.gitlab_file))
             if args.gitlab_file
             else validate_markdown_text(args.gitlab_comment_text, source_label="--gitlab-comment-text")
         )
-        gl_errs, gl_warns = _validate_gitlab_against_findings(findings_path, gl_txt)
+        gl_errs, gl_warns = _validate_gitlab_against_findings(
+            findings_path,
+            gl_txt,
+            require_critical_security=is_critical,
+        )
         for w in gl_warns:
             print(f"[WARN] {w}", file=sys.stderr)
         if gl_errs:
@@ -949,6 +1063,7 @@ def cmd_ship(args: argparse.Namespace) -> int:
                 needs_in_progress_first=snap["needs_in_progress_first"],
                 findings_file=findings_path,
                 warnings_out=cu_warns,
+                require_critical_security=is_critical,
             )
             for w in cu_warns:
                 print(f"[WARN] {w}", file=sys.stderr)
@@ -994,6 +1109,7 @@ def cmd_ship(args: argparse.Namespace) -> int:
             attach_files=args.attach,
             repo_dir=Path(args.repo).resolve() if args.repo else None,
             findings_file=findings_path,
+            require_critical_security=is_critical,
         )
         results["clickup"] = cu_res
 
@@ -1049,6 +1165,17 @@ def cmd_clickup_draft(args: argparse.Namespace) -> int:
 def cmd_clickup_post(args: argparse.Namespace) -> int:
     repo_dir = Path(args.repo).resolve() if args.repo else None
     findings_path = Path(args.findings) if args.findings else None
+    is_critical = _has_critical_probe_receipt(
+        repo_dir=repo_dir,
+        task_id=args.task_id,
+        findings_path=findings_path,
+    )
+    if is_critical and not findings_path:
+        print(
+            "[CRITICAL_GATE_BLOCKED] CRITICAL security surface receipt found; `--findings <mr<IID>_r<N>.findings.md>` is mandatory before posting.",
+            file=sys.stderr,
+        )
+        return 1
     if args.dry_run:
         snap = inspect_clickup_task(args.task_id, repo_dir=repo_dir, do_sync=False)
         warns: List[str] = []
@@ -1059,6 +1186,7 @@ def cmd_clickup_post(args: argparse.Namespace) -> int:
             needs_in_progress_first=snap["needs_in_progress_first"],
             findings_file=findings_path,
             warnings_out=warns,
+            require_critical_security=is_critical,
         )
         for w in warns:
             print(f"[WARN] {w}", file=sys.stderr)
@@ -1078,6 +1206,7 @@ def cmd_clickup_post(args: argparse.Namespace) -> int:
         attach_files=args.attach,
         repo_dir=repo_dir,
         findings_file=findings_path,
+        require_critical_security=is_critical,
     )
     print(f"[OK] ClickUp updated for {res['task_id']} (status={res['status_updated_to'] or 'unchanged'})")
     if res.get("output"):

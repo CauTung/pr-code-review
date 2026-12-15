@@ -14,6 +14,12 @@
     "recurring_threshold": 2,
     "ui_path_patterns": [],
     "builtin_rule_packs": "auto",
+    "security_profile": "standard",
+    "critical_path_patterns": [],
+    "targeted_gates": [],
+    "prefer_targeted_tests": false,
+    "test_env_files": [],
+    "gate_env_overrides": {},
     "generated_artifact_patterns": [],
     "production_origins": [],
     "risk_rule_packs": []

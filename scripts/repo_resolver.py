@@ -14,7 +14,7 @@ import subprocess
 from typing import Dict, List, Optional, Tuple
 import urllib.parse
 
-from env_paths import resolve_workspaces_roots
+from env_paths import find_repo_review_policy_file, resolve_workspaces_roots
 
 
 @dataclass
@@ -394,6 +394,19 @@ def detect_repo_stack(repo_dir: Path) -> List[str]:
     if (repo_dir / "go.mod").is_file():
         stacks.append("Go")
 
+    has_iac_or_edge = (
+        (repo_dir / "sst.config.ts").is_file()
+        or (repo_dir / "sst.config.mjs").is_file()
+        or any(repo_dir.glob("apps/*/sst.config.*"))
+        or (repo_dir / "wrangler.jsonc").is_file()
+        or (repo_dir / "wrangler.toml").is_file()
+        or (repo_dir / "serverless.yml").is_file()
+        or (repo_dir / "infra" / "cloudflare").is_dir()
+        or any(repo_dir.glob("*.tf"))
+    )
+    if has_iac_or_edge:
+        stacks.append("IaC / Edge")
+
     return stacks or ["Generic"]
 
 
@@ -427,7 +440,7 @@ def discover_project_context_files(repo_dir: Path, hints: Optional[List[str]] = 
             line = raw_line.strip()
             if line.startswith(("-", "*")) and len(line) > 2:
                 constraints_rules.append(line.lstrip("-* ").strip())
-                if len(constraints_rules) >= 10:
+                if len(constraints_rules) >= 30:
                     break
         if _CLICKUP_ONLY_CHANNEL_RE.search(c_text):
             preferred_review_channel = "clickup-only"
@@ -448,12 +461,15 @@ def discover_project_context_files(repo_dir: Path, hints: Optional[List[str]] = 
                 if any(h in name_low for h in clean_hints):
                     matched_specs.append(str(md))
 
+    policy_path = find_repo_review_policy_file(repo_dir)
+
     return {
         "detected_stack": detect_repo_stack(repo_dir),
         "instruction_files": instruction_files,
         "constraints_file": str(constraints_path) if constraints_path else None,
         "constraints_rules": constraints_rules,
         "preferred_review_channel": preferred_review_channel,
+        "review_policy_file": str(policy_path) if policy_path else None,
         "spec_dirs": spec_dirs,
         "matched_specs": matched_specs[:15],
     }

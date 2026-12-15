@@ -1,0 +1,29 @@
+{
+  "name": "database_migrations",
+  "description": "SQL migration safety rules for monetary precision, destructive DDL, and unbounded mutations",
+  "stack_match": ["Backend API (Node/TypeScript)", "Laravel / PHP", "Python", "Go"],
+  "generated_artifact_patterns": [],
+  "rules": [
+    {
+      "id": "SQL_FLOAT_FOR_MONEY",
+      "path_glob": ["*.sql"],
+      "pattern": "(?i)(?:price|amount|balance|total|subtotal|fee|revenue|payout|refund)[a-z0-9_]*[\"']?\\s+(?:float|real|double\\s+precision)\\b",
+      "message": "Floating-point SQL column used for monetary/financial field; use `numeric`/`decimal` or integer minor units.",
+      "severity": "WARN"
+    },
+    {
+      "id": "SQL_DESTRUCTIVE_DDL",
+      "path_glob": ["*.sql"],
+      "pattern": "(?i)\\b(?:DROP\\s+TABLE|DROP\\s+COLUMN|TRUNCATE\\s+(?:TABLE\\s+)?)\\b",
+      "message": "Destructive DDL (`DROP TABLE`/`DROP COLUMN`/`TRUNCATE`) in migration; verify expand-and-contract safety and audit-trail retention.",
+      "severity": "WARN"
+    },
+    {
+      "id": "SQL_UNBOUNDED_MUTATION",
+      "path_glob": ["*.sql"],
+      "pattern": "(?i)^\\s*(?:DELETE\\s+FROM|UPDATE\\s+\\S+\\s+SET)\\b(?!.*\\bWHERE\\b)[^;]*;\\s*$",
+      "message": "Unbounded `UPDATE`/`DELETE` without `WHERE` clause in SQL migration.",
+      "severity": "CRITICAL"
+    }
+  ]
+}

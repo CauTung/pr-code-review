@@ -1,0 +1,22 @@
+{
+  "name": "iac_and_edge",
+  "description": "Infrastructure-as-Code, S3 bucket protection, and IAM least-privilege warnings",
+  "stack_match": ["Backend API (Node/TypeScript)", "IaC / Edge"],
+  "generated_artifact_patterns": [],
+  "rules": [
+    {
+      "id": "S3_PUBLIC_ACCESS_OR_ACL",
+      "path_glob": ["*sst.config*", "*infra*", "*.tf", "*.yml", "*.yaml", "*.json", "*storage*"],
+      "pattern": "(?:public-read(?:-write)?|blockPublicAcls\\s*[:=]\\s*false|ignorePublicAcls\\s*[:=]\\s*false|restrictPublicBuckets\\s*[:=]\\s*false)",
+      "message": "Public S3 ACL or disabled Block Public Access detected; verify private storage policy.",
+      "severity": "CRITICAL"
+    },
+    {
+      "id": "IAM_WILDCARD_PERMISSION",
+      "path_glob": ["*sst.config*", "*infra*", "*.tf", "*.yml", "*.yaml", "*.json"],
+      "pattern": "(?:actions?\\s*[:=]\\s*\\[\\s*['\"]\\*['\"]\\s*\\]|resources?\\s*[:=]\\s*\\[\\s*['\"]\\*['\"]\\s*\\]|\"Action\"\\s*:\\s*\"\\*\"|\"Resource\"\\s*:\\s*\"\\*\")",
+      "message": "Wildcard IAM `Action` or `Resource` (`*`); scope permissions to least-privilege ARNs and actions.",
+      "severity": "WARN"
+    }
+  ]
+}

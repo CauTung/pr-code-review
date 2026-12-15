@@ -47,6 +47,7 @@ SEVERITIES = ("Must Fix", "Should Fix", "Nice-to-fix", "Spec Gap")
 TAGS = ("dev-bug", "spec-gap", "guardrail-gap")
 VERDICTS = ("REQUEST CHANGES", "APPROVED WITH FOLLOW-UPS", "APPROVED", "BLOCKED")
 STATUSES = ("open", "resolved", "regressed", "waived", "deferred")
+RISK_TIERS = ("LOW", "MEDIUM", "CRITICAL")
 CATEGORIES = (
     "escaping-injection",
     "authz-secrets",
@@ -67,7 +68,10 @@ CATEGORIES = (
 FINDING_HEADER_RE = re.compile(
     r"^##\s+(F\d+)\s+\[([^\]]+)\]\s+\[([^\]]+)\](?:\s+\[([^\]]+)\])?\s+(.+?)\s*$"
 )
-META_RE = re.compile(r"^(Verdict|SHA|Language|Runtime|Must Fix justification)\s*:\s*(.+?)\s*$", re.IGNORECASE)
+META_RE = re.compile(
+    r"^(Verdict|SHA|Language|Runtime|Risk Tier|Security Probes|Must Fix justification)\s*:\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
 FIELD_RE = re.compile(r"^-\s+(Location|Scenario|Fix|Status)\s*:\s*(.+?)\s*$", re.IGNORECASE)
 VERIF_RE = re.compile(r"^-\s+(Ran\s*&\s*passed|Ran\s*&\s*failed|Not\s+run)\s*:\s*(.*?)\s*$", re.IGNORECASE)
 FINDING_ID_RE = re.compile(r"\bF(\d+)\b")
@@ -78,11 +82,13 @@ SECRET_MASK_RES: List[re.Pattern] = [
     re.compile(r"gh[pousr]_[A-Za-z0-9]{30,}"),
     re.compile(r"shp(?:at|ca|pa|ss)_[A-Za-z0-9]{32,}"),
     re.compile(r"sk_(?:live|test)_[A-Za-z0-9]{20,}"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     re.compile(r"xox[baprs]-[A-Za-z0-9\-]{10,}"),
     re.compile(r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{16,}"),
+    re.compile(r"((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp)://[^:\s/@\"']+:?)([^@\s/\"']{6,})(?=@)"),
     re.compile(
-        r"""(?i)((?:access|refresh|api|auth|client)?[_-]?(?:token|secret|password|passwd|api[_-]?key)["']?\s*[:=]\s*["']?)([A-Za-z0-9._\-/+]{12,})"""
+        r"""(?i)((?:access|refresh|api|auth|client|hash|encryption|signing|session|smtp|jwt|webhook|aws|private)?[_-]?(?:token|secret|password|passwd|api[_-]?key|encryption[_-]?key)["']?\s*[:=]\s*["']?)([A-Za-z0-9._\-/+=]{12,})"""
     ),
 ]
 
@@ -209,6 +215,8 @@ def parse_findings(text: str) -> Dict[str, Any]:
         "sha": meta.get("sha", ""),
         "language": meta.get("language", ""),
         "runtime": meta.get("runtime", ""),
+        "risk_tier": meta.get("risk tier", "").strip().upper(),
+        "security_probes": meta.get("security probes", "").strip(),
         "must_fix_justification": meta.get("must fix justification", ""),
         "findings": findings,
         "verification": verification,
@@ -259,6 +267,7 @@ def validate_findings(
     doc: Dict[str, Any],
     prev_doc: Optional[Dict[str, Any]] = None,
     must_fix_soft_cap: int = 5,
+    require_critical_security: bool = False,
 ) -> Tuple[List[str], List[str]]:
     """Return (errors, warnings) for a canonical findings document (optionally vs previous round)."""
     errors: List[str] = []
@@ -274,6 +283,11 @@ def validate_findings(
         errors.append("Missing `Runtime:` line (VERIFIED (...) | NOT VERIFIED (...) | N/A).")
     if not doc.get("has_verification"):
         errors.append("Missing `## Verification` block (Ran & passed / Ran & failed / Not run).")
+    risk_tier = (doc.get("risk_tier") or "").strip().upper()
+    if risk_tier and risk_tier not in RISK_TIERS:
+        errors.append(f"Invalid `Risk Tier:` `{risk_tier}` (expected one of {', '.join(RISK_TIERS)}).")
+    if require_critical_security and risk_tier != "CRITICAL":
+        errors.append("CRITICAL security surface detected; findings must declare `Risk Tier: CRITICAL`.")
 
     seen_ids = set()
     must_fix_open = 0
@@ -324,6 +338,18 @@ def validate_findings(
         failed_pr = [g for g in doc["verification"]["failed"] if "attributed: pr" in g.lower()]
         if failed_pr:
             errors.append(f"APPROVED blocked: gate(s) failing due to the PR: {', '.join(failed_pr)}.")
+        if risk_tier == "CRITICAL" or require_critical_security:
+            sec_probes = (doc.get("security_probes") or "").strip()
+            sec_low = sec_probes.lower()
+            is_missing_probe = (
+                not sec_probes
+                or sec_low in ("n/a", "none", "tbd", "pending")
+                or sec_low.startswith("pending ")
+            )
+            if is_missing_probe:
+                errors.append(
+                    "APPROVED blocked for CRITICAL risk tier: record concrete adversarial checks in `Security Probes:` (or `waived (<reason, by whom>)`)."
+                )
     if verdict == "REQUEST CHANGES" and not must_fix_open:
         warnings.append("Verdict is REQUEST CHANGES but no open Must Fix item exists (check severity calibration).")
 
@@ -539,6 +565,9 @@ def render_verification_block(receipt: Dict[str, Any]) -> Dict[str, List[str]]:
             failed.append(f"{name} (attributed: {'env?' if env_like else 'PR?'} — confirm vs target baseline)")
     if receipt.get("ui_affecting"):
         not_run.append("runtime/visual check (reason: requires browser/preview — mark VERIFIED or hand to QA)")
+    if receipt.get("detected_risk_tier") == "CRITICAL" and receipt.get("security_surfaces"):
+        surfs = ", ".join(str(s) for s in receipt["security_surfaces"])
+        not_run.append(f"security adversarial probes (reason: CRITICAL surface(s): {surfs} — record results in Security Probes:)")
     return {"passed": passed, "failed": failed, "not_run": not_run}
 
 
@@ -639,42 +668,128 @@ def load_adversarial_probes() -> List[Dict[str, Any]]:
         return []
 
 
+_SURFACE_PATH_HINTS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("auth_session", ("/auth/", "/guards/", "/policy/", "/policies/", "route-policies", "/rbac/", "/acl/", "/session", "/login")),
+    ("payments_money", ("/payment", "/billing/", "/checkout/", "webhook", "ipn", "refund", "payout", "withdraw", "ledger", "escrow", "pricing")),
+    ("storage_upload", ("/storage/", "upload", "presign", "avatar", "document", "media-cdn")),
+    ("db_migrations", ("/migrations/", ".sql", "/schema/")),
+    ("iac_edge_headers", ("sst.config", "/infra/", "wrangler.", "cloudflare", ".tf", "next.config.", "helmet", "cors", ".gitlab-ci.yml", ".github/workflows/")),
+    ("html_sanitizer", ("sanitize", "/content/src/html", "richtext", "rich-text", "xss")),
+    ("rate_limit_crypto", ("rate-limit", "rate_limit", "throttle", "crypto", "cipher", "encrypt")),
+    ("workers_cron", ("/jobs/", "worker", "cron", "queue", "sqs", "scheduler")),
+    ("deps_supply_chain", ("package.json", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "composer.json", "composer.lock", "pyproject.toml", "poetry.lock", "requirements.txt")),
+)
+
+_SURFACE_CONTENT_RES: Tuple[Tuple[str, re.Pattern], ...] = (
+    ("auth_session", re.compile(r"\b(?:requireAuth|requireRole|getSession|disableCookieCache|trustedOrigins|crossSubDomainCookies|additionalFields|session_lifetime|jwt\.verify|bcrypt|argon2)\b")),
+    ("payments_money", re.compile(r"\b(?:createHmac|timingSafeEqual|SecureHash|webhook|ipn|refund|payout|withdrawal|ledger|escrow|idempotencyKey)\b")),
+    ("storage_upload", re.compile(r"\b(?:presign|getSignedUrl|PutObject|GetObject|verifyObjectUploaded|fileFilter|multer)\b")),
+    ("db_migrations", re.compile(r"(?i)\b(?:ALTER\s+TABLE|CREATE\s+TABLE|DROP\s+TABLE|DROP\s+COLUMN|TRUNCATE)\b")),
+    ("iac_edge_headers", re.compile(r"(?:Content-Security-Policy|Strict-Transport-Security|X-Frame-Options|Access-Control-Allow-Origin|BlockPublicAcls|cloudfront|iam\.Policy)")),
+    ("html_sanitizer", re.compile(r"(?:dangerouslySetInnerHTML|innerHTML|outerHTML|v-html|srcDoc|srcdoc|parseFragment|DOMPurify|sanitizeHtml)")),
+    ("rate_limit_crypto", re.compile(r"(?:x-forwarded-for|x-real-ip|rateLimit|createCipheriv|AES-GCM|crypto\.subtle)")),
+)
+
+_LOW_ONLY_EXTS = (
+    ".md", ".txt", ".css", ".scss", ".sass", ".less", ".svg",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".woff", ".woff2", ".ico",
+)
+
+
+def classify_risk_surfaces(
+    changed_paths: Iterable[str],
+    added_blob: str = "",
+    removed_blob: str = "",
+    critical_path_patterns: Optional[Iterable[str]] = None,
+    security_profile: str = "standard",
+) -> Dict[str, Any]:
+    """Deterministically classify security surfaces and risk tier (`LOW` | `MEDIUM` | `CRITICAL`)."""
+    paths = [p.replace("\\", "/").strip() for p in changed_paths if p and p.strip()]
+    diff_blob = f"{added_blob or ''}\n{removed_blob or ''}"
+    surfaces: List[str] = []
+    critical_files: List[str] = []
+
+    def _add_surface(name: str) -> None:
+        if name not in surfaces:
+            surfaces.append(name)
+
+    def _add_crit_file(path_str: str) -> None:
+        if path_str not in critical_files:
+            critical_files.append(path_str)
+
+    crit_pats = [str(pat).strip() for pat in (critical_path_patterns or []) if str(pat).strip()]
+
+    for p in paths:
+        low_p = "/" + p.lower().lstrip("/")
+        base_p = Path(p).name.lower()
+        for surf, hints in _SURFACE_PATH_HINTS:
+            if any((h in low_p) or (base_p == h) or low_p.endswith(h) for h in hints):
+                _add_surface(surf)
+                if surf != "deps_supply_chain" or security_profile == "strict":
+                    _add_crit_file(p)
+        if crit_pats and any(fnmatch.fnmatch(p, pat) or fnmatch.fnmatch("/" + p.lstrip("/"), pat) for pat in crit_pats):
+            _add_surface("custom_critical_path")
+            _add_crit_file(p)
+
+    for surf, pat in _SURFACE_CONTENT_RES:
+        if pat.search(diff_blob):
+            _add_surface(surf)
+
+    crit_surfaces = [s for s in surfaces if s != "deps_supply_chain" or security_profile == "strict"]
+    if crit_surfaces or critical_files:
+        tier = "CRITICAL"
+    elif paths and all(p.lower().endswith(_LOW_ONLY_EXTS) or "/locales/" in ("/" + p.lower()) for p in paths):
+        tier = "LOW"
+    else:
+        tier = "MEDIUM"
+
+    return {
+        "detected_risk_tier": tier,
+        "security_surfaces": surfaces,
+        "critical_files": critical_files[:30],
+        "fast_track_allowed": tier == "LOW",
+    }
+
+
 def select_adversarial_probes(
     changed_paths: Iterable[str],
     added_lines_blob: str = "",
-    limit: int = 4,
+    limit: int = 6,
 ) -> List[Dict[str, Any]]:
-    """Return adversarial probe checklists relevant to changed risk surfaces."""
+    """Return adversarial probe checklists relevant to changed risk surfaces (content OR path hints, security-first)."""
     paths = [p.replace("\\", "/").lower() for p in changed_paths if p]
     blob = added_lines_blob or ""
-    selected: List[Dict[str, Any]] = []
-    for item in load_adversarial_probes():
+    candidates: List[Tuple[int, int, Dict[str, Any]]] = []
+    for idx, item in enumerate(load_adversarial_probes()):
         c_hints = item.get("content_hints") or []
         p_hints = [str(h).lower() for h in (item.get("path_hints") or []) if h]
-        matched = False
+        content_match = False
         if c_hints:
             for pat in c_hints:
                 if not pat:
                     continue
                 try:
                     if re.search(str(pat), blob, re.IGNORECASE):
-                        matched = True
+                        content_match = True
                         break
                 except re.error:
                     continue
-        elif p_hints:
-            matched = any(h in p for p in paths for h in p_hints)
-        if matched:
-            selected.append(
-                {
-                    "id": str(item.get("id") or ""),
-                    "surface": str(item.get("surface") or ""),
-                    "probes": [str(x) for x in (item.get("probes") or [])],
-                }
+        path_match = bool(p_hints and any(h in p for p in paths for h in p_hints))
+        if content_match or path_match:
+            prio = int(item.get("priority") if isinstance(item.get("priority"), (int, float)) else 50)
+            candidates.append(
+                (
+                    prio,
+                    idx,
+                    {
+                        "id": str(item.get("id") or ""),
+                        "surface": str(item.get("surface") or ""),
+                        "probes": [str(x) for x in (item.get("probes") or [])],
+                    },
+                )
             )
-            if len(selected) >= limit:
-                break
-    return selected
+    candidates.sort(key=lambda t: (t[0], t[1]))
+    return [entry for _, _, entry in candidates[:limit]]
 
 
 def scaffold_findings_file(
@@ -697,6 +812,14 @@ def scaffold_findings_file(
             if _gate_key(g) not in {_gate_key(x) for x in block["passed"] + block["failed"] + block["not_run"]}:
                 block["not_run"].append(g)
     runtime = "NOT VERIFIED (list checks handed to QA/dev)" if (receipt or {}).get("ui_affecting") else "N/A"
+    risk_tier = str((receipt or {}).get("detected_risk_tier") or (prev_doc or {}).get("risk_tier") or "MEDIUM").upper()
+    if risk_tier not in RISK_TIERS:
+        risk_tier = "MEDIUM"
+    prev_probes = str((prev_doc or {}).get("security_probes") or "").strip()
+    if risk_tier == "CRITICAL":
+        security_probes = prev_probes if (prev_probes and prev_probes.lower() not in ("n/a", "none")) else "PENDING (record adversarial probe inputs & results before APPROVED)"
+    else:
+        security_probes = prev_probes or "N/A"
     body_lines: List[str] = []
     carried = 0
     for pf in (prev_doc or {}).get("findings") or []:
@@ -729,6 +852,8 @@ def scaffold_findings_file(
             "short_sha": short_sha,
             "language": language or "vi",
             "runtime": runtime,
+            "risk_tier": risk_tier,
+            "security_probes": security_probes,
             "verification_block": format_verification_block(block),
             "findings_body": "\n".join(body_lines).rstrip(),
         },

@@ -405,11 +405,23 @@ def scaffold_changelog_draft(
             prev_p = latest_prior_findings(c_dir, iid, before_round=r_num)
             if prev_p:
                 prev_doc = load_findings(prev_p)
+        receipt = None
+        if snapshot.get("task_dir"):
+            probes_dir = Path(snapshot["task_dir"]) / "evidence" / ".probes"
+            if probes_dir.is_dir():
+                pat = f"mr_{iid}_verify_*.json" if iid else "*verify_*.json"
+                pfs = sorted(probes_dir.glob(pat), key=lambda p: p.stat().st_mtime, reverse=True)
+                if pfs:
+                    try:
+                        receipt = json.loads(pfs[0].read_text(encoding="utf-8"))
+                    except Exception:
+                        receipt = None
         return scaffold_findings_file(
             c_dir,
             iid=iid or 0,
             round_num=r_num,
             short_sha=short_sha or "HEAD",
+            receipt=receipt,
             prev_doc=prev_doc,
             language=resolved_lang,
             overwrite=overwrite,
@@ -586,6 +598,7 @@ def validate_clickup_draft(
     findings_file: Optional[Path] = None,
     prev_findings_file: Optional[Path] = None,
     warnings_out: Optional[List[str]] = None,
+    require_critical_security: bool = False,
 ) -> Tuple[bool, List[str]]:
     """Pre-flight validator enforcing ClickUp comment hygiene, company KPI policy, and canonical findings SSOT."""
     errors: List[str] = []
@@ -635,7 +648,7 @@ def validate_clickup_draft(
             if not any(h in low_txt for h in ("review focus:", "please review focus on:")):
                 errors.append("Missing mandatory changelog section `Review focus:`.")
 
-    review_cfg = resolve_review_settings()
+    review_cfg = resolve_review_settings(p.parents[4] if len(p.parts) >= 5 else None)
     len_warn = clickup_length_warning(text, int(review_cfg.get("clickup_max_lines") or 15))
     if len_warn and warnings_out is not None:
         warnings_out.append(len_warn)
@@ -653,6 +666,7 @@ def validate_clickup_draft(
             doc,
             prev_doc=prev_doc,
             must_fix_soft_cap=int(review_cfg.get("must_fix_soft_cap") or 5),
+            require_critical_security=require_critical_security,
         )
         errors.extend(f_errs)
         if warnings_out is not None:
@@ -669,6 +683,7 @@ def post_clickup_update(
     attach_files: Optional[str] = None,
     repo_dir: Optional[Path] = None,
     findings_file: Optional[Path] = None,
+    require_critical_security: bool = False,
 ) -> Dict[str, Any]:
     """Validate draft against all governance gates, then execute `task_sync.py`."""
     ts_script = _get_task_sync_script()
@@ -684,6 +699,7 @@ def post_clickup_update(
         is_mr_dedicate=snapshot["is_mr_dedicate"],
         needs_in_progress_first=snapshot["needs_in_progress_first"],
         findings_file=findings_file,
+        require_critical_security=require_critical_security,
     )
     if not ok:
         raise ValueError("ClickUp pre-flight validation failed:\n- " + "\n- ".join(errs))

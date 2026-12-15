@@ -53,6 +53,12 @@ LINE_RULES: List[Tuple[str, str, re.Pattern, str]] = [
         "SQL query built via string interpolation; use parameterized queries / bind variables.",
     ),
     (
+        "SQL_RAW_INTERPOLATION",
+        "CRITICAL",
+        re.compile(r"""\bsql\.raw\s*\(\s*`[^`]*\$\{"""),
+        "Interpolated `sql.raw(\\`...${...}\\`)` bypasses parameterization; use tagged `sql\\`...\\`` bindings.",
+    ),
+    (
         "SHELL_INJECTION_RISK",
         "CRITICAL",
         re.compile(r"""\b(?:subprocess\.(?:run|Popen|call)\([^)]*shell\s*=\s*True|child_process\.exec\(\s*`[^`]*\$\{)"""),
@@ -104,8 +110,12 @@ def is_ignored_path(file_path: str) -> bool:
     return any(seg in IGNORED_DIRS for seg in parts[:-1])
 
 
-def extract_added_hunks(repo_dir: Path, base_ref: str, head_sha: str) -> Dict[str, List[Tuple[int, str]]]:
-    """Extract only newly added `+` lines per file from `git diff -U0 base_ref...head_sha`."""
+def extract_diff_hunks(
+    repo_dir: Path,
+    base_ref: str,
+    head_sha: str,
+) -> Tuple[Dict[str, List[Tuple[int, str]]], Dict[str, List[Tuple[int, str]]]]:
+    """Extract added (`+`) and removed (`-`) lines per file from `git diff -U0 base_ref...head_sha`."""
     res = subprocess.run(
         ["git", "-C", str(repo_dir), "diff", "-U0", f"{base_ref}...{head_sha}"],
         capture_output=True,
@@ -113,14 +123,23 @@ def extract_added_hunks(repo_dir: Path, base_ref: str, head_sha: str) -> Dict[st
         timeout=30,
     )
     if res.returncode != 0:
-        return {}
+        return {}, {}
 
-    file_lines: Dict[str, List[Tuple[int, str]]] = {}
+    added_lines: Dict[str, List[Tuple[int, str]]] = {}
+    removed_lines: Dict[str, List[Tuple[int, str]]] = {}
     cur_file = ""
+    rem_file = ""
     cur_line = 0
-    hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+    rem_line = 0
+    hunk_re = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
     for raw in res.stdout.splitlines():
+        if raw.startswith("--- a/"):
+            rem_file = raw[6:].strip()
+            continue
+        if raw.startswith("--- /dev/null"):
+            rem_file = ""
+            continue
         if raw.startswith("+++ b/"):
             cur_file = raw[6:].strip()
             continue
@@ -129,12 +148,22 @@ def extract_added_hunks(repo_dir: Path, base_ref: str, head_sha: str) -> Dict[st
             continue
         m_h = hunk_re.match(raw)
         if m_h:
-            cur_line = int(m_h.group(1))
+            rem_line = int(m_h.group(1))
+            cur_line = int(m_h.group(2))
             continue
         if raw.startswith("+") and not raw.startswith("+++") and cur_file:
-            file_lines.setdefault(cur_file, []).append((cur_line, raw[1:]))
+            added_lines.setdefault(cur_file, []).append((cur_line, raw[1:]))
             cur_line += 1
-    return file_lines
+        elif raw.startswith("-") and not raw.startswith("---") and rem_file:
+            removed_lines.setdefault(rem_file, []).append((rem_line, raw[1:]))
+            rem_line += 1
+    return added_lines, removed_lines
+
+
+def extract_added_hunks(repo_dir: Path, base_ref: str, head_sha: str) -> Dict[str, List[Tuple[int, str]]]:
+    """Extract only newly added `+` lines per file from `git diff -U0 base_ref...head_sha`."""
+    added, _ = extract_diff_hunks(repo_dir, base_ref, head_sha)
+    return added
 
 
 def scan_added_lines(file_lines: Dict[str, List[Tuple[int, str]]]) -> Dict[str, Any]:
@@ -363,6 +392,172 @@ def load_builtin_rule_packs(
     }
 
 
+STRUCTURAL_PACK_EXTS = (".json", ".jsonc", ".yml", ".yaml", ".sql")
+
+
+def _is_test_file(file_path: str) -> bool:
+    norm = file_path.replace("\\", "/").lower()
+    base = os.path.basename(norm)
+    if base.startswith("test_") or ".spec." in base or ".test." in base:
+        return True
+    parts = [p for p in norm.split("/") if p]
+    return any(seg in {"tests", "__tests__", "test", "spec"} for seg in parts[:-1])
+
+
+REMOVED_CONTROL_RULES: List[Tuple[str, str, re.Pattern, str]] = [
+    (
+        "REMOVED_AUTH_OR_ROLE_GUARD",
+        "CRITICAL",
+        re.compile(r"\b(?:requireAuth|requireRole|UseGuards|authorize|isAuthenticated|verifyToken)\b"),
+        "Authentication/authorization guard removed in diff; verify route remains protected.",
+    ),
+    (
+        "REMOVED_SIGNATURE_OR_CRYPTO_CHECK",
+        "CRITICAL",
+        re.compile(r"\b(?:timingSafeEqual|verify[A-Za-z0-9_]*(?:Hash|Signature)|createHmac)\b"),
+        "Cryptographic signature/HMAC verification removed; verify payload authenticity is preserved.",
+    ),
+    (
+        "REMOVED_COOKIE_OR_SESSION_SAFETY",
+        "CRITICAL",
+        re.compile(r"(?:\bdisableCookieCache\b|\bhttpOnly\s*:\s*true\b|\bsecure\s*:\s*true\b|\binput\s*:\s*false\b)"),
+        "Session/cookie/field-input hardening flag removed; verify no session-cache or mass-assignment regression.",
+    ),
+    (
+        "REMOVED_LOCK_OR_STRICT_VALIDATION",
+        "WARN",
+        re.compile(r"(?:\.for\(\s*['\"]update['\"]\s*\)|\bFOR\s+UPDATE\b|\bpg_advisory_xact_lock\b|\.strict\(\s*\))"),
+        "Concurrency lock or strict schema validation removed; check for race conditions or extra-field injection.",
+    ),
+]
+
+
+def scan_removed_controls(
+    removed_lines: Dict[str, List[Tuple[int, str]]],
+    added_lines: Optional[Dict[str, List[Tuple[int, str]]]] = None,
+) -> List[Dict[str, Any]]:
+    """Detect removed (`-`) security/auth/lock controls that were not re-added in the same file."""
+    findings: List[Dict[str, Any]] = []
+    added_map = added_lines or {}
+    for file_path, numbered in sorted(removed_lines.items()):
+        if is_ignored_path(file_path):
+            continue
+        added_blob = "\n".join(txt for _, txt in added_map.get(file_path, []))
+        for ln, raw_txt in numbered:
+            stripped = raw_txt.strip()
+            if not stripped or stripped.startswith(("//", "#", "/*", "*")):
+                continue
+            if any(tok in raw_txt for tok in SUPPRESS_TOKENS):
+                continue
+            for rule_id, sev, pat, msg in REMOVED_CONTROL_RULES:
+                m = pat.search(stripped)
+                if m and not pat.search(added_blob):
+                    findings.append({
+                        "rule": rule_id,
+                        "severity": sev,
+                        "file": file_path,
+                        "line": ln,
+                        "snippet": stripped[:120],
+                        "message": msg,
+                    })
+    return findings
+
+
+TEST_SKIP_RE = re.compile(
+    r"(?:\.(?:skip|only)\s*\(|\b(?:xit|xdescribe|xtest)\s*\(|@unittest\.skip|pytest\.mark\.skip)"
+)
+SECURITY_ASSERT_RE = re.compile(
+    r"\b(?:401|403|404|Unauthorized|Forbidden|invalid[_ -]?signature)\b",
+    re.IGNORECASE,
+)
+
+
+def scan_test_integrity(
+    added_lines: Dict[str, List[Tuple[int, str]]],
+    removed_lines: Optional[Dict[str, List[Tuple[int, str]]]] = None,
+) -> List[Dict[str, Any]]:
+    """Detect skipped tests or weakened security assertions (`401`/`403`/`404`) in test files."""
+    findings: List[Dict[str, Any]] = []
+    for file_path, numbered in sorted(added_lines.items()):
+        if not _is_test_file(file_path):
+            continue
+        for ln, raw_txt in numbered:
+            stripped = raw_txt.strip()
+            if not stripped or any(tok in raw_txt for tok in SUPPRESS_TOKENS):
+                continue
+            if TEST_SKIP_RE.search(stripped):
+                findings.append({
+                    "rule": "TEST_SKIP_OR_ONLY_ADDED",
+                    "severity": "WARN",
+                    "file": file_path,
+                    "line": ln,
+                    "snippet": stripped[:120],
+                    "message": "`.skip`/`.only` added in test file; verify security/regression coverage was not disabled.",
+                })
+    for file_path, numbered in sorted((removed_lines or {}).items()):
+        if not _is_test_file(file_path):
+            continue
+        added_blob = "\n".join(txt for _, txt in added_lines.get(file_path, []))
+        for ln, raw_txt in numbered:
+            stripped = raw_txt.strip()
+            if not stripped or stripped.startswith(("//", "#", "/*", "*")):
+                continue
+            if any(tok in raw_txt for tok in SUPPRESS_TOKENS):
+                continue
+            m = SECURITY_ASSERT_RE.search(stripped)
+            if m and not re.search(re.escape(m.group(0)), added_blob, re.IGNORECASE):
+                findings.append({
+                    "rule": "SECURITY_TEST_ASSERTION_REMOVED",
+                    "severity": "WARN",
+                    "file": file_path,
+                    "line": ln,
+                    "snippet": stripped[:120],
+                    "message": f"Security test assertion (`{m.group(0)}`) removed without replacement in file.",
+                })
+    return findings
+
+
+PKG_LIFECYCLE_RE = re.compile(r'"(?:pre|post)install"\s*:')
+PKG_UNPINNED_RE = re.compile(
+    r'"([^"]+)"\s*:\s*"(\*|latest|git\+|github:|https?://[^"]+|file:[^"]+)"',
+    re.IGNORECASE,
+)
+_MANIFEST_META_KEYS = {"homepage", "repository", "bugs", "url", "$schema", "license", "documentation"}
+
+
+def scan_dependency_manifests(added_lines: Dict[str, List[Tuple[int, str]]]) -> List[Dict[str, Any]]:
+    """Audit package manifests for lifecycle install scripts and unpinned/remote dependencies."""
+    findings: List[Dict[str, Any]] = []
+    for file_path, numbered in sorted(added_lines.items()):
+        base = os.path.basename(file_path.replace("\\", "/")).lower()
+        if base not in ("package.json", "composer.json", "pyproject.toml"):
+            continue
+        for ln, raw_txt in numbered:
+            stripped = raw_txt.strip()
+            if not stripped or any(tok in raw_txt for tok in SUPPRESS_TOKENS):
+                continue
+            if base == "package.json" and PKG_LIFECYCLE_RE.search(stripped):
+                findings.append({
+                    "rule": "PKG_LIFECYCLE_SCRIPT_ADDED",
+                    "severity": "CRITICAL",
+                    "file": file_path,
+                    "line": ln,
+                    "snippet": stripped[:120],
+                    "message": "Install lifecycle script (`preinstall`/`postinstall`) added in package.json; audit supply-chain risk.",
+                })
+            m_unp = PKG_UNPINNED_RE.search(stripped)
+            if m_unp and m_unp.group(1).lower() not in _MANIFEST_META_KEYS:
+                findings.append({
+                    "rule": "UNPINNED_OR_REMOTE_DEPENDENCY",
+                    "severity": "WARN",
+                    "file": file_path,
+                    "line": ln,
+                    "snippet": stripped[:120],
+                    "message": f"Unpinned or remote dependency `{m_unp.group(1)}: {m_unp.group(2)}`; pin immutable version/lockfile.",
+                })
+    return findings
+
+
 def scan_extra_rules(
     file_lines: Dict[str, List[Tuple[int, str]]],
     settings: Dict[str, Any] | None = None,
@@ -428,25 +623,27 @@ def scan_extra_rules(
             continue
         if _is_extra_skipped(file_path):
             continue
+        is_structural = file_path.replace("\\", "/").lower().endswith(STRUCTURAL_PACK_EXTS)
         for ln, raw in numbered:
             stripped = raw.strip()
             if not stripped or any(tok in raw for tok in SUPPRESS_TOKENS):
                 continue
-            for rule_id, pat, msg in PLACEHOLDER_RULES:
-                if pat.search(stripped):
-                    findings.append({"rule": rule_id, "severity": "WARN", "file": file_path, "line": ln, "snippet": stripped[:120], "message": msg})
-            if origins:
-                for m in ABS_ORIGIN_RE.finditer(stripped):
-                    if m.group(0).rstrip("/").lower() in origins:
-                        findings.append({
-                            "rule": "HARDCODED_ENV_ORIGIN",
-                            "severity": "WARN",
-                            "file": file_path,
-                            "line": ln,
-                            "snippet": stripped[:120],
-                            "message": "Absolute environment origin hardcoded; use the project's base-URL helper/config.",
-                        })
-                        break
+            if not is_structural:
+                for rule_id, pat, msg in PLACEHOLDER_RULES:
+                    if pat.search(stripped):
+                        findings.append({"rule": rule_id, "severity": "WARN", "file": file_path, "line": ln, "snippet": stripped[:120], "message": msg})
+                if origins:
+                    for m in ABS_ORIGIN_RE.finditer(stripped):
+                        if m.group(0).rstrip("/").lower() in origins:
+                            findings.append({
+                                "rule": "HARDCODED_ENV_ORIGIN",
+                                "severity": "WARN",
+                                "file": file_path,
+                                "line": ln,
+                                "snippet": stripped[:120],
+                                "message": "Absolute environment origin hardcoded; use the project's base-URL helper/config.",
+                            })
+                            break
             for rule_id, sev, pat, msg, globs in packs:
                 if globs and not _path_matches(file_path, globs):
                     continue
@@ -509,18 +706,21 @@ def scan_diff_risks(
     base_ref: str,
     head_sha: str,
     detected_stacks: Optional[List[str]] = None,
+    settings: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Run diff-scoped security, loop, complexity, and reliability scan on `base_ref...head_sha`.
+    Run diff-scoped security, negative-diff, test-integrity, supply-chain, and reliability scan.
     Prefers `process-task/scripts/security/audit_diff_quality.py` (SSOT) when available,
     falling back to the standalone scanner on machines without `process-task`.
-    Generic config-driven WARN rules (`scan_extra_rules`) always run on top.
     """
-    file_lines = extract_added_hunks(repo_dir, base_ref, head_sha)
+    file_lines, removed_lines = extract_diff_hunks(repo_dir, base_ref, head_sha)
     try:
-        extra = scan_extra_rules(file_lines, detected_stacks=detected_stacks)
+        extra = scan_extra_rules(file_lines, settings=settings, detected_stacks=detected_stacks)
     except Exception:
         extra = []
+    extra.extend(scan_removed_controls(removed_lines, file_lines))
+    extra.extend(scan_test_integrity(file_lines, removed_lines))
+    extra.extend(scan_dependency_manifests(file_lines))
 
     delegated = _delegate_to_process_task(repo_dir, base_ref, head_sha)
     if delegated is not None:

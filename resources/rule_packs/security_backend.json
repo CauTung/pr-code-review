@@ -1,0 +1,43 @@
+{
+  "name": "security_backend",
+  "description": "Strict backend security rules for proxy headers, session cookie caching, CORS, TLS verification, and crypto RNG",
+  "stack_match": ["Backend API (Node/TypeScript)", "Laravel / PHP", "Python", "Go"],
+  "generated_artifact_patterns": [],
+  "rules": [
+    {
+      "id": "X_FORWARDED_FOR_DIRECT_TRUST",
+      "path_glob": ["*.ts", "*.js", "*.py", "*.php", "*.go"],
+      "pattern": "(?:x-forwarded-for|x-real-ip)",
+      "message": "Direct read of client-spoofable `x-forwarded-for`/`x-real-ip`; use framework-verified `request.ip` / trusted proxy source IP.",
+      "severity": "WARN"
+    },
+    {
+      "id": "GET_SESSION_NO_DISABLE_COOKIE_CACHE",
+      "path_glob": ["*guard*", "*auth*", "*middleware*"],
+      "pattern": "\\bgetSession\\([^)]*\\)(?!.*disableCookieCache)",
+      "message": "`getSession()` in auth/guard path without `disableCookieCache: true` may serve revoked sessions from cookie cache.",
+      "severity": "WARN"
+    },
+    {
+      "id": "CORS_WILDCARD_ORIGIN",
+      "path_glob": ["*.ts", "*.js", "*.py", "*.php", "*.go"],
+      "pattern": "(?:origin\\s*:\\s*(?:true|['\"]\\*['\"])|Access-Control-Allow-Origin['\",\\s:]+\\*)",
+      "message": "Permissive CORS `origin: true` or `*` weakens origin isolation; pin explicit trusted HTTPS origins.",
+      "severity": "CRITICAL"
+    },
+    {
+      "id": "TLS_VERIFY_DISABLED",
+      "path_glob": ["*.ts", "*.js", "*.py", "*.php", "*.go"],
+      "pattern": "(?:rejectUnauthorized\\s*:\\s*false|NODE_TLS_REJECT_UNAUTHORIZED\\s*=\\s*['\"]?0|\\bverify\\s*=\\s*False\\b)",
+      "message": "TLS certificate verification disabled (`rejectUnauthorized: false` / `verify=False`); vulnerable to MITM.",
+      "severity": "CRITICAL"
+    },
+    {
+      "id": "WEAK_CRYPTO_OR_NONCRYPTO_RAND",
+      "path_glob": ["*auth*", "*token*", "*secret*", "*invite*", "*payment*", "*crypto*"],
+      "pattern": "(?:createHash\\(\\s*['\"](?:md5|sha1)['\"]\\s*\\)|\\bMath\\.random\\(\\s*\\))",
+      "message": "Weak hash (`md5`/`sha1`) or non-cryptographic `Math.random()` in security-sensitive module; use `crypto.randomBytes`/`randomInt`/`sha256+`.",
+      "severity": "WARN"
+    }
+  ]
+}

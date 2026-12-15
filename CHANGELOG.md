@@ -1,5 +1,17 @@
 # Changelog — `pr-code-review`
 
+## `v2.4.0` — `2026-12-15`
+
+- **Deterministic Risk-Tier Escalation & Hard-Blocked `CRITICAL` Gate ([scripts/findings.py](scripts/findings.py), [scripts/worktree_verify.py](scripts/worktree_verify.py), [scripts/cr.py](scripts/cr.py), [resources/templates/findings.md](resources/templates/findings.md)):**
+  - Added `classify_risk_surfaces()` (`LOW` | `MEDIUM` | `CRITICAL`) detecting auth/session, payments/money, storage/uploads, DB migrations, IaC/edge/headers, HTML sanitizers, rate-limit/crypto, workers/cron, supply-chain, and `critical_path_patterns`.
+  - Enforced `[CRITICAL_GATE_BLOCKED]` across `gitlab-comment`, `clickup-post`, and `ship` when a `CRITICAL` probe receipt exists without `--findings`, and blocked `APPROVED` in `validate_findings()` unless `Risk Tier: CRITICAL` and concrete `Security Probes:` results are recorded.
+- **Negative-Diff, Test-Integrity, Supply-Chain & Strict Security Scanners ([scripts/diff_risk_audit.py](scripts/diff_risk_audit.py), [scripts/worktree_verify.py](scripts/worktree_verify.py), `resources/rule_packs/`):**
+  - Added `extract_diff_hunks()`, `scan_removed_controls()` (catches deleted auth guards, HMAC/signature checks, cookie/input flags, and DB locks), `scan_test_integrity()` (catches added `.skip`/`.only` and removed `401`/`403`/`404` assertions), `scan_dependency_manifests()` (catches lifecycle scripts and unpinned dependencies), and synced `SQL_RAW_INTERPOLATION` with `process-task`.
+  - Added built-in `security_backend.json`, `iac_and_edge.json`, and `database_migrations.json` rule packs; expanded `SECRET_LINE_RE` / `SECRET_MASK_RES` (AWS keys, credentialed DB URIs, secret assignments) and fixed `.env*.example` filename matching.
+- **Per-Repo Policy Loader, Targeted Security Gates & Adversarial Probes ([scripts/env_paths.py](scripts/env_paths.py), [scripts/repo_resolver.py](scripts/repo_resolver.py), [resources/data/adversarial_probes.json](resources/data/adversarial_probes.json)):**
+  - Added `.cr.json` / `tasks/review-policy.json` resolution (`security_profile`, `critical_path_patterns`, `targeted_gates`, `prefer_targeted_tests`, safe `test_env_files`, `gate_env_overrides`, and `risk_rule_packs`) plus `"IaC / Edge"` stack detection.
+  - Fixed `select_adversarial_probes()` (`content_hints OR path_hints` with priority ordering) and expanded `adversarial_probes.json` with 7 security/infra probe suites plus `CRITICAL` walkthrough in [`references/review_checklist.md`](references/review_checklist.md).
+
 ## `v2.3.0` — `2026-12-11`
 
 - **Canonical Findings SSOT & Finding Lifecycle ([scripts/findings.py](scripts/findings.py), [scripts/clickup_bridge.py](scripts/clickup_bridge.py), [scripts/cr.py](scripts/cr.py)):**

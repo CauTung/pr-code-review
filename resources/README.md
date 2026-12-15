@@ -4,11 +4,14 @@ Machine-readable rule packs, draft templates, and adversarial probe vectors used
 
 ```text
 resources/
-├── rule_packs/               # Stack-matched WARN rules auto-loaded by diff_risk_audit.py
+├── rule_packs/               # Stack-matched rules auto-loaded by diff_risk_audit.py
 │   ├── shopify_liquid.json
 │   ├── frontend_web.json
 │   ├── php_cms.json
-│   └── backend_api.json
+│   ├── backend_api.json
+│   ├── security_backend.json
+│   ├── iac_and_edge.json
+│   └── database_migrations.json
 ├── templates/                # SSOT draft templates loaded by findings.py & clickup_bridge.py
 │   ├── findings.md
 │   ├── gitlab_review.md
