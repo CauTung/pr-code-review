@@ -49,6 +49,7 @@ from diff_risk_audit import (
     scan_dependency_manifests,
     scan_diff_risks,
     scan_extra_rules,
+    scan_orm_and_async_risks,
     scan_prompt_injection_lines,
     scan_prompt_injection_text,
     scan_removed_controls,
@@ -81,6 +82,7 @@ from worktree_verify import (
     _exec_single_gate,
     _symlink_workspace_node_modules,
     build_sanitized_gate_env,
+    classify_diff_file,
     detect_untrusted_execution_changes,
     discover_quality_commands,
     extract_token_budgeted_diff,
@@ -1858,10 +1860,11 @@ class TestV25ExecutionAndPromptSafety(unittest.TestCase):
             "DATABASE_URL": "postgres://prod:prod@db/prod_db",
             "SSH_AUTH_SOCK": "/tmp/ssh-agent.sock",
         }
-        scrubbed = build_sanitized_gate_env(
+        scrubbed_balanced = build_sanitized_gate_env(
             base_env=fake_env,
             gate_env_overrides={"NODE_OPTIONS": "--max-old-space-size=1024"},
             node_bin_dir=Path("/opt/node/bin"),
+            ignore_scripts=False,
         )
         for secret_key in (
             "GITLAB_TOKEN",
@@ -1871,13 +1874,16 @@ class TestV25ExecutionAndPromptSafety(unittest.TestCase):
             "DATABASE_URL",
             "SSH_AUTH_SOCK",
         ):
-            self.assertNotIn(secret_key, scrubbed)
-        self.assertEqual(scrubbed["HOME"], "/tmp/fakehome")
-        self.assertEqual(scrubbed["DATABASE_URL_TEST"], "postgres://test:test@localhost/test_db")
-        self.assertEqual(scrubbed["CI"], "1")
-        self.assertEqual(scrubbed["npm_config_ignore_scripts"], "true")
-        self.assertEqual(scrubbed["NODE_OPTIONS"], "--max-old-space-size=1024")
-        self.assertTrue(scrubbed["PATH"].startswith("/opt/node/bin"))
+            self.assertNotIn(secret_key, scrubbed_balanced)
+        self.assertEqual(scrubbed_balanced["HOME"], "/tmp/fakehome")
+        self.assertEqual(scrubbed_balanced["DATABASE_URL_TEST"], "postgres://test:test@localhost/test_db")
+        self.assertEqual(scrubbed_balanced["CI"], "1")
+        self.assertNotIn("npm_config_ignore_scripts", scrubbed_balanced)
+        self.assertEqual(scrubbed_balanced["NODE_OPTIONS"], "--max-old-space-size=1024")
+        self.assertTrue(scrubbed_balanced["PATH"].startswith("/opt/node/bin"))
+
+        scrubbed_strict = build_sanitized_gate_env(base_env=fake_env, ignore_scripts=True)
+        self.assertEqual(scrubbed_strict["npm_config_ignore_scripts"], "true")
 
     def test_untrusted_manifest_edit_pauses_execution_before_running_scripts(self):
         tmp_repo = Path(tempfile.mkdtemp(prefix="cr-v25-exec-"))
@@ -1946,7 +1952,7 @@ class TestV25ExecutionAndPromptSafety(unittest.TestCase):
             self.assertEqual(static_receipt["quality_gates"], [])
             self.assertTrue(static_receipt["overall_pass"])
 
-            # Branch 3: Benign package.json edit explicitly approved via allow_untrusted_scripts=True
+            # Branch 3: Benign package.json edit under default `balanced` mode runs 1-shot without extra turns
             subprocess.run(["git", "checkout", "main"], cwd=tmp_repo, check=True, capture_output=True)
             subprocess.run(["git", "checkout", "-b", "feat/benign-pkg"], cwd=tmp_repo, check=True, capture_output=True)
             (tmp_repo / "package.json").write_text(
@@ -1959,12 +1965,29 @@ class TestV25ExecutionAndPromptSafety(unittest.TestCase):
                 ["git", "rev-parse", "HEAD"], cwd=tmp_repo, check=True, capture_output=True, text=True
             ).stdout.strip()
 
-            ran_receipt = run_worktree_verification(
-                repo_dir=tmp_repo, head_sha=benign_sha, base_ref="main", iid=101, allow_untrusted_scripts=True
+            balanced_receipt = run_worktree_verification(repo_dir=tmp_repo, head_sha=benign_sha, base_ref="main", iid=101)
+            self.assertEqual(balanced_receipt["execution_gate"]["status"], "RAN")
+            self.assertEqual(balanced_receipt["execution_gate"]["trust_mode"], "balanced")
+            self.assertFalse(balanced_receipt["execution_gate"]["ignore_scripts"])
+            self.assertTrue(balanced_receipt["overall_pass"])
+
+            # Branch 4: `strict` mode via `.cr.json` pauses on benign package.json edit until --allow-untrusted-scripts
+            subprocess.run(["git", "checkout", "main"], cwd=tmp_repo, check=True, capture_output=True)
+            (tmp_repo / ".cr.json").write_text(
+                json.dumps({"review": {"execution_trust_mode": "strict"}}),
+                encoding="utf-8",
             )
-            self.assertEqual(ran_receipt["execution_gate"]["status"], "RAN")
-            self.assertTrue(ran_receipt["execution_gate"]["allow_untrusted_scripts"])
-            self.assertTrue(ran_receipt["overall_pass"])
+            strict_paused = run_worktree_verification(repo_dir=tmp_repo, head_sha=benign_sha, base_ref="main", iid=102)
+            self.assertEqual(strict_paused["execution_gate"]["status"], "PAUSED")
+            self.assertEqual(strict_paused["execution_gate"]["trust_mode"], "strict")
+            self.assertFalse(strict_paused["overall_pass"])
+
+            strict_ran = run_worktree_verification(
+                repo_dir=tmp_repo, head_sha=benign_sha, base_ref="main", iid=102, allow_untrusted_scripts=True
+            )
+            self.assertEqual(strict_ran["execution_gate"]["status"], "RAN")
+            self.assertTrue(strict_ran["execution_gate"]["ignore_scripts"])
+            self.assertTrue(strict_ran["overall_pass"])
         finally:
             shutil.rmtree(tmp_repo, ignore_errors=True)
 
@@ -2006,6 +2029,211 @@ class TestV25ExecutionAndPromptSafety(unittest.TestCase):
     def test_skill_md_stays_within_thin_skill_limit(self):
         skill_lines = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8").splitlines()
         self.assertLessEqual(len(skill_lines), 120, f"SKILL.md has {len(skill_lines)} lines (>120)")
+
+
+class TestV251DeterministicUpgrades(unittest.TestCase):
+    def test_context_radar_detects_duplicate_helpers_in_shared_utils(self):
+        tmp_repo = Path(tempfile.mkdtemp(prefix="cr-v251-radar-"))
+        try:
+            subprocess.run(["git", "init", "-b", "main"], cwd=tmp_repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "qa.test@example.com"], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "config", "user.name", "QA Tester"], cwd=tmp_repo, check=True)
+
+            (tmp_repo / "src" / "utils").mkdir(parents=True)
+            (tmp_repo / "src" / "utils" / "money.ts").write_text(
+                "export function formatCurrency(amount: number): string {\n  return `$${amount.toFixed(2)}`;\n}\n",
+                encoding="utf-8",
+            )
+            (tmp_repo / "src" / "features").mkdir(parents=True)
+            (tmp_repo / "src" / "features" / "home.ts").write_text(
+                "export function render(): string {\n  return 'home';\n}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_repo, check=True, capture_output=True)
+
+            subprocess.run(["git", "checkout", "-b", "feat/cart-pricing"], cwd=tmp_repo, check=True, capture_output=True)
+            (tmp_repo / "src" / "features" / "cart").mkdir(parents=True)
+            (tmp_repo / "src" / "features" / "cart" / "pricing.ts").write_text(
+                "function formatCurrency(val: number): string {\n  return `$${val}`;\n}\n"
+                "function render(): string {\n  return 'cart';\n}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "add cart pricing"], cwd=tmp_repo, check=True, capture_output=True)
+            head_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=tmp_repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            radar = scan_context_radar(
+                tmp_repo,
+                "main",
+                head_sha,
+                ["src/features/cart/pricing.ts"],
+            )
+            dupes = radar.get("potential_duplicate_helpers") or []
+            self.assertEqual(len(dupes), 1)
+            self.assertEqual(dupes[0]["name"], "formatCurrency")
+            self.assertEqual(dupes[0]["added_in"], "src/features/cart/pricing.ts")
+            self.assertEqual(dupes[0]["existing_on_target"], "src/utils/money.ts")
+            self.assertFalse(any(d["name"] == "render" for d in dupes))
+        finally:
+            shutil.rmtree(tmp_repo, ignore_errors=True)
+
+    def test_diff_breakdown_and_no_test_delta_warning(self):
+        self.assertEqual(classify_diff_file("src/service_test.go"), "test")
+        self.assertEqual(classify_diff_file("styles/theme.css"), "docs_style")
+        self.assertEqual(classify_diff_file("package.json"), "config")
+        self.assertEqual(classify_diff_file("src/service.py"), "logic")
+
+        tmp_repo = Path(tempfile.mkdtemp(prefix="cr-v251-bd-"))
+        tmp_no_tests = Path(tempfile.mkdtemp(prefix="cr-v251-notests-"))
+        try:
+            # Repo WITH existing test suite on main
+            subprocess.run(["git", "init", "-b", "main"], cwd=tmp_repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "qa.test@example.com"], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "config", "user.name", "QA Tester"], cwd=tmp_repo, check=True)
+            (tmp_repo / "tests").mkdir()
+            (tmp_repo / "tests" / "test_app.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+            (tmp_repo / "src").mkdir()
+            (tmp_repo / "src" / "service.py").write_text("def base():\n    return 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_repo, check=True, capture_output=True)
+
+            big_py_body = "\n".join(f"def fn_{i}(x):\n    return x + {i}" for i in range(30)) + "\n"
+
+            # Branch A: >=50 logic lines, 0 test changes -> WARN NO_TEST_DELTA_ON_LOGIC_CHANGE, overall_pass=True
+            subprocess.run(["git", "checkout", "-b", "feat/logic-no-test"], cwd=tmp_repo, check=True, capture_output=True)
+            (tmp_repo / "src" / "service.py").write_text(big_py_body, encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "logic change"], cwd=tmp_repo, check=True, capture_output=True)
+            sha_a = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_repo, check=True, capture_output=True, text=True).stdout.strip()
+            rec_a = run_worktree_verification(repo_dir=tmp_repo, head_sha=sha_a, base_ref="main", iid=201, static_only=True)
+            bd_a = rec_a["diff"]["breakdown"]
+            self.assertGreaterEqual(bd_a["logic_lines"], 50)
+            self.assertEqual(bd_a["test_files"], 0)
+            self.assertTrue(rec_a["overall_pass"])
+            self.assertTrue(
+                any(f["rule"] == "NO_TEST_DELTA_ON_LOGIC_CHANGE" and f["severity"] == "WARN" for f in rec_a["diff_risk_scan"]["findings"])
+            )
+
+            # Branch B: >=50 CSS lines only -> docs_style_files=1, logic_lines=0, NO warning
+            subprocess.run(["git", "checkout", "main"], cwd=tmp_repo, check=True, capture_output=True)
+            subprocess.run(["git", "checkout", "-b", "feat/css-only"], cwd=tmp_repo, check=True, capture_output=True)
+            (tmp_repo / "styles").mkdir()
+            (tmp_repo / "styles" / "theme.css").write_text(
+                "\n".join(f".c-{i} {{ margin: {i}px; }}" for i in range(60)) + "\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "css change"], cwd=tmp_repo, check=True, capture_output=True)
+            sha_b = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_repo, check=True, capture_output=True, text=True).stdout.strip()
+            rec_b = run_worktree_verification(repo_dir=tmp_repo, head_sha=sha_b, base_ref="main", iid=202, static_only=True)
+            bd_b = rec_b["diff"]["breakdown"]
+            self.assertEqual(bd_b["docs_style_files"], 1)
+            self.assertEqual(bd_b["logic_lines"], 0)
+            self.assertFalse(
+                any(f["rule"] == "NO_TEST_DELTA_ON_LOGIC_CHANGE" for f in rec_b["diff_risk_scan"]["findings"])
+            )
+
+            # Branch C: >=50 logic lines + Go *_test.go -> test_files=1, NO warning
+            subprocess.run(["git", "checkout", "main"], cwd=tmp_repo, check=True, capture_output=True)
+            subprocess.run(["git", "checkout", "-b", "feat/logic-with-gotest"], cwd=tmp_repo, check=True, capture_output=True)
+            (tmp_repo / "src" / "service.py").write_text(big_py_body, encoding="utf-8")
+            (tmp_repo / "src" / "service_test.go").write_text("package src\nfunc TestSvc() {}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "logic with test"], cwd=tmp_repo, check=True, capture_output=True)
+            sha_c = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_repo, check=True, capture_output=True, text=True).stdout.strip()
+            rec_c = run_worktree_verification(repo_dir=tmp_repo, head_sha=sha_c, base_ref="main", iid=203, static_only=True)
+            bd_c = rec_c["diff"]["breakdown"]
+            self.assertEqual(bd_c["test_files"], 1)
+            self.assertFalse(
+                any(f["rule"] == "NO_TEST_DELTA_ON_LOGIC_CHANGE" for f in rec_c["diff_risk_scan"]["findings"])
+            )
+
+            # Repo WITHOUT test suite on main -> NO warning
+            subprocess.run(["git", "init", "-b", "main"], cwd=tmp_no_tests, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "qa.test@example.com"], cwd=tmp_no_tests, check=True)
+            subprocess.run(["git", "config", "user.name", "QA Tester"], cwd=tmp_no_tests, check=True)
+            (tmp_no_tests / "src").mkdir()
+            (tmp_no_tests / "src" / "service.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=tmp_no_tests, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_no_tests, check=True, capture_output=True)
+            subprocess.run(["git", "checkout", "-b", "feat/no-suite"], cwd=tmp_no_tests, check=True, capture_output=True)
+            (tmp_no_tests / "src" / "service.py").write_text(big_py_body, encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=tmp_no_tests, check=True)
+            subprocess.run(["git", "commit", "-m", "logic change"], cwd=tmp_no_tests, check=True, capture_output=True)
+            sha_nt = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_no_tests, check=True, capture_output=True, text=True).stdout.strip()
+            rec_nt = run_worktree_verification(repo_dir=tmp_no_tests, head_sha=sha_nt, base_ref="main", iid=204, static_only=True)
+            self.assertFalse(
+                any(f["rule"] == "NO_TEST_DELTA_ON_LOGIC_CHANGE" for f in rec_nt["diff_risk_scan"]["findings"])
+            )
+        finally:
+            shutil.rmtree(tmp_repo, ignore_errors=True)
+            shutil.rmtree(tmp_no_tests, ignore_errors=True)
+
+    def test_orm_raw_sql_and_python_async_blocking_rules(self):
+        added = {
+            "src/repo.ts": [
+                (1, "await prisma.$queryRawUnsafe(`SELECT * FROM users WHERE id = ${uid}`);"),
+                (2, "await prisma.$queryRaw`SELECT * FROM users WHERE id = ${uid}`;"),
+            ],
+            "app/Repo.php": [
+                (1, '$rows = DB::select(DB::raw("SELECT * FROM users WHERE id = $id"));'),
+                (2, '$safe = DB::select("SELECT * FROM users WHERE id = ?", [$id]);'),
+            ],
+            "app/models.cs": [
+                (1, 'var u = ctx.Users.FromSqlRaw($"SELECT * FROM Users WHERE Id = {id}");'),
+                (2, 'var s = ctx.Users.FromSql($"SELECT * FROM Users WHERE Id = {id}");'),
+            ],
+            "app/views.py": [
+                (1, 'session.execute(text(f"SELECT * FROM users WHERE id = {uid}"))'),
+                (2, 'session.execute(text("SELECT * FROM users WHERE id = :id"), {"id": uid})'),
+                (3, 'User.objects.extra(where=[f"name = \'{name}\'"])'),
+                (4, "async def fetch_report(url: str):"),
+                (5, "    r = requests.get(url)"),
+                (6, "    time.sleep(1)"),
+                (7, "    ok = await asyncio.to_thread(requests.get, url)"),
+                (8, "def sync_fetch(url: str):"),
+                (9, "    return requests.get(url)"),
+            ],
+        }
+        hits = scan_orm_and_async_risks(added)
+        summary = [(h["file"], h["line"], h["rule"], h["severity"]) for h in hits]
+        self.assertEqual(
+            summary,
+            [
+                ("app/Repo.php", 1, "ORM_RAW_SQL_INTERPOLATION", "CRITICAL"),
+                ("app/models.cs", 1, "ORM_RAW_SQL_INTERPOLATION", "CRITICAL"),
+                ("app/views.py", 1, "ORM_RAW_SQL_INTERPOLATION", "CRITICAL"),
+                ("app/views.py", 3, "ORM_RAW_SQL_INTERPOLATION", "CRITICAL"),
+                ("app/views.py", 5, "ASYNC_BLOCKING_IO_PYTHON", "WARN"),
+                ("app/views.py", 6, "ASYNC_BLOCKING_IO_PYTHON", "WARN"),
+                ("src/repo.ts", 1, "ORM_RAW_SQL_INTERPOLATION", "CRITICAL"),
+            ],
+        )
+
+    def test_security_backend_catches_python_fastapi_django_wildcard_cors(self):
+        added = {
+            "app/main.py": [
+                (10, 'app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True)'),
+            ],
+            "app/settings.py": [
+                (22, "CORS_ALLOW_ALL_ORIGINS = True"),
+            ],
+            "app/safe.py": [
+                (5, 'app.add_middleware(CORSMiddleware, allow_origins=["https://app.example.com"])'),
+            ],
+        }
+        hits = scan_extra_rules(added, settings={"builtin_rule_packs": "auto"}, detected_stacks=["Python"])
+        cors_hits = [(h["file"], h["line"], h["rule"], h["severity"]) for h in hits if h["rule"] == "CORS_WILDCARD_ORIGIN"]
+        self.assertEqual(
+            cors_hits,
+            [
+                ("app/main.py", 10, "CORS_WILDCARD_ORIGIN", "CRITICAL"),
+                ("app/settings.py", 22, "CORS_WILDCARD_ORIGIN", "CRITICAL"),
+            ],
+        )
 
 
 if __name__ == "__main__":

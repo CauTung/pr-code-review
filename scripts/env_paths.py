@@ -277,6 +277,7 @@ REVIEW_SETTING_DEFAULTS: Dict[str, object] = {
     "production_origins": [],
     "risk_rule_packs": [],
     "security_profile": "standard",
+    "execution_trust_mode": "balanced",
     "critical_path_patterns": DEFAULT_CRITICAL_PATH_PATTERNS,
     "targeted_gates": [],
     "prefer_targeted_tests": False,
@@ -393,6 +394,11 @@ def resolve_review_settings(repo_dir: Optional[Path] = None) -> Dict[str, object
                 if prof in ("standard", "strict"):
                     out[key] = prof
                 continue
+            if key == "execution_trust_mode" and isinstance(val, str):
+                mode = val.strip().lower()
+                if mode in ("balanced", "strict"):
+                    out[key] = mode
+                continue
             if isinstance(default, bool) and isinstance(val, bool):
                 out[key] = val
             elif isinstance(default, list) and isinstance(val, list):
@@ -406,11 +412,15 @@ def resolve_review_settings(repo_dir: Optional[Path] = None) -> Dict[str, object
         ("CR_COMMENT_LANGUAGE", "comment_language"),
         ("CR_CLICKUP_MAX_LINES", "clickup_max_lines"),
         ("CR_MUST_FIX_SOFT_CAP", "must_fix_soft_cap"),
+        ("CR_EXECUTION_TRUST_MODE", "execution_trust_mode"),
     ):
         raw = (os.environ.get(env_key) or "").strip()
         if not raw:
             continue
-        if isinstance(REVIEW_SETTING_DEFAULTS[key], int):
+        if key == "execution_trust_mode":
+            if raw.lower() in ("balanced", "strict"):
+                out[key] = raw.lower()
+        elif isinstance(REVIEW_SETTING_DEFAULTS[key], int):
             if raw.isdigit():
                 out[key] = int(raw)
         else:

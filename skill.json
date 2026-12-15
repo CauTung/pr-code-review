@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft-07/schema#",
   "name": "pr-code-review",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "description": "Portable, stack-agnostic Lead PR/MR code review orchestrator with 1-shot parallel worktree verification, batched headless CDP GitLab automation, explicit uncheck of Delete source branch, optional multi-channel commenting, and ClickUp task-sync governance.",
   "author": "Antigravity Engineering",
   "license": "MIT",
@@ -51,13 +51,13 @@
     {
       "name": "context_radar",
       "entrypoint": "scripts/context_radar.py",
-      "description": "Cross-feature sibling caller, custom event contract, CSS stacking/specificity, and HTML/a11y trap radar.",
+      "description": "Cross-feature sibling caller, custom event contract, duplicate-helper reuse, CSS stacking/specificity, and HTML/a11y trap radar.",
       "args": []
     },
     {
       "name": "diff_risk_audit",
       "entrypoint": "scripts/diff_risk_audit.py",
-      "description": "Standalone diff-scoped security, infinite loop, O(n^2) complexity, N+1 I/O, and reliability scanner on added (+) lines.",
+      "description": "Standalone diff-scoped security, ORM raw-SQL, Python async-blocking, infinite loop, O(n^2) complexity, N+1 I/O, and reliability scanner on added (+) lines.",
       "args": []
     },
     {

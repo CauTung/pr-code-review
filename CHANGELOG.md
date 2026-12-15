@@ -1,10 +1,23 @@
 # Changelog — `pr-code-review`
 
+## `v2.5.1` — `2026-12-15`
+
+- **Duplicate-Helper Reuse Radar ([scripts/context_radar.py](scripts/context_radar.py), [scripts/cr.py](scripts/cr.py)):**
+  - Added `_extract_added_helper_defs()` and `_git_grep_duplicate_helpers()` (`potential_duplicate_helpers`) to cross-check newly defined non-trivial functions/helpers against existing shared utility paths (`utils/`, `helpers/`, `shared/`, `common/`, `lib/`, `core/`, `support/`) on `base_ref`, surfaced under `Reviewer Radar`.
+- **Diff Category Breakdown & Missing-Test Signal ([scripts/worktree_verify.py](scripts/worktree_verify.py), [scripts/diff_risk_audit.py](scripts/diff_risk_audit.py), [scripts/cr.py](scripts/cr.py)):**
+  - Expanded `_is_test_file()` and `is_ignored_path()` to recognize Go/Rust/Python `*_test.<ext>` files.
+  - Added `classify_diff_file()` and `diff.breakdown` (`logic`, `test`, `config`, `docs_style`, `generated`) plus non-blocking `WARN: NO_TEST_DELTA_ON_LOGIC_CHANGE` when `>=50` logic lines change with zero test-file changes in a repo that already has tests.
+- **ORM Raw-SQL Escape Hatches, Python Async-Blocking & Wildcard CORS ([scripts/diff_risk_audit.py](scripts/diff_risk_audit.py), [resources/rule_packs/security_backend.json](resources/rule_packs/security_backend.json)):**
+  - Added `scan_orm_and_async_risks()` flagging interpolated Prisma `$queryRawUnsafe`/`$executeRawUnsafe`, Laravel `DB::raw`/`select`, SQLAlchemy `text(f"...")`, Django `.extra()`/`RawSQL()`, and EF Core `FromSqlRaw($"...")` as `CRITICAL` (`ORM_RAW_SQL_INTERPOLATION`), plus synchronous `requests.*`/`time.sleep`/`urlopen` inside Python `async def` as `WARN` (`ASYNC_BLOCKING_IO_PYTHON`).
+  - Expanded `CORS_WILDCARD_ORIGIN` in [`security_backend.json`](resources/rule_packs/security_backend.json) to cover FastAPI `allow_origins=["*"]` and Django `CORS_ALLOW_ALL_ORIGINS = True`.
+- **Runtime Hygiene & Verify-RED Guidance ([references/review_checklist.md](references/review_checklist.md)):**
+  - Added concise checks for bounded module-level caches/queues, TOCTOU across `await`/I/O, no-op polling writes, derived-state `useEffect`, complete external mocks, and ephemeral `Verify-RED` repro tests for complex `MEDIUM`/`CRITICAL` logic or AuthZ bugs.
+
 ## `v2.5.0` — `2026-12-15`
 
 - **Execution Safety & Sandboxed Gate Environment ([scripts/worktree_verify.py](scripts/worktree_verify.py), [scripts/cr.py](scripts/cr.py), [scripts/findings.py](scripts/findings.py), [SKILL.md](SKILL.md)):**
   - Re-ordered `run_worktree_verification()` to run read-only static diff risk & context radar scans *before* creating a worktree, installing dependencies, or executing quality gates.
-  - Added `build_sanitized_gate_env()` (explicit env allowlist stripping host tokens/secrets, forcing `npm_config_ignore_scripts=true`), `--ignore-scripts` on `pnpm install`, and `detect_untrusted_execution_changes()` pausing install/build/test gates (`Execution Gate: PAUSED`) on manifest/build/tooling edits unless `--allow-untrusted-scripts` is explicitly passed (plus `--static-only` mode).
+  - Added `build_sanitized_gate_env()` (explicit env allowlist stripping host tokens/secrets), `execution_trust_mode` (`"balanced"` default for internal repos pausing on added `preinstall`/`postinstall` scripts vs `"strict"` pausing on any manifest/build/CI config edit with `--ignore-scripts`), and `--static-only` / `--allow-untrusted-scripts` CLI flags.
 - **Prompt Injection & Trojan Source Defense ([scripts/diff_risk_audit.py](scripts/diff_risk_audit.py), [scripts/cr.py](scripts/cr.py), [SKILL.md](SKILL.md), [references/review_checklist.md](references/review_checklist.md)):**
   - Added Hard-Gate #5 in [`SKILL.md`](SKILL.md) treating MR diffs, commits, comments, and ClickUp text strictly as untrusted data.
   - Added `scan_prompt_injection_lines()` (scanning comments and Markdown without honoring suppress tokens) and `scan_prompt_injection_text()` (scanning MR titles, descriptions, notes, commits, and ClickUp comments) for prompt-override directives and `BIDI_TROJAN_SOURCE` Unicode overrides.

@@ -15,6 +15,7 @@
     "ui_path_patterns": [],
     "builtin_rule_packs": "auto",
     "security_profile": "standard",
+    "execution_trust_mode": "balanced",
     "critical_path_patterns": [],
     "targeted_gates": [],
     "prefer_targeted_tests": false,

@@ -51,8 +51,9 @@ Always apply **Section 0** regardless of tech stack (works for any platform — 
 
 `scripts/diff_risk_audit.py` auto-loads matching built-in stack rule packs from `resources/rule_packs/*.json` by `Detected Stack` (override via `review.builtin_rule_packs`: `"auto"` | list of pack names | `[]`), and merges user rules from `config/local.json -> review` plus optional per-repo/workspace policy (`.cr.json` or `tasks/review-policy.json`):
 
-- `builtin_rule_packs`: `"auto"` (default), explicit pack list (`["shopify_liquid", "frontend_web", "security_backend"]`), or `[]` to disable.
+- `builtin_rule_packs`: `"auto"` (default), explicit pack list (`["shopify_liquid", "frontend_web", "seo_geo", "security_backend"]`), or `[]` to disable.
 - `security_profile`: `"standard"` (default) or `"strict"` (treats dependency/supply-chain edits as `CRITICAL`).
+- `execution_trust_mode`: `"balanced"` (default for internal repos — scrubs host env, runs normal manifest/config PRs 1-shot without `--ignore-scripts`, and pauses only on added `preinstall`/`postinstall` lifecycle scripts) or `"strict"` (enables `--ignore-scripts` and pauses on any manifest/build/CI config edit).
 - `critical_path_patterns`: extra path globs that force `Risk Tier: CRITICAL` and block Fast-Track.
 - `targeted_gates` & `prefer_targeted_tests`: `[{name, path_glob, command, cwd?, env?}]` for security suites triggered by matching paths, plus optional `test_env_files` (`.env.test*`/`.env.local*` only) and `gate_env_overrides`.
 - `generated_artifact_patterns`: glob list for framework dev-artifact outputs that should not be committed (e.g., `["*dev-types.d.ts", "*/.cache/*"]`).

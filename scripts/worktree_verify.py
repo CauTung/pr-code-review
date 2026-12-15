@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from context_radar import scan_context_radar
 from diff_risk_audit import (
+    _is_test_file,
     _path_matches,
     detect_scope_drift,
     extract_diff_hunks,
@@ -109,6 +110,48 @@ def is_generated_path(path_str: str) -> bool:
     if base in GENERATED_LOCK_FILES:
         return True
     return bool(GENERATED_PATH_RE.search(norm))
+
+
+_CONFIG_EXACT_BASENAMES = {
+    "package.json", "tsconfig.json", "jsconfig.json", "pyproject.toml",
+    "cargo.toml", "go.mod", "go.sum", "composer.json", "gemfile",
+    "dockerfile", "makefile", "cmakelists.txt", ".gitignore", ".gitattributes",
+    ".gitlab-ci.yml", "docker-compose.yml", "docker-compose.yaml",
+}
+_DOCS_STYLE_EXTS = (
+    ".md", ".txt", ".rst", ".css", ".scss", ".sass", ".less",
+    ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico",
+    ".woff", ".woff2", ".json", ".yml", ".yaml", ".toml", ".xml", ".csv",
+)
+
+
+def classify_diff_file(path_str: str) -> str:
+    """Classify a changed path into `generated` | `test` | `config` | `docs_style` | `logic`."""
+    norm = (path_str or "").replace("\\", "/").lstrip("./")
+    if is_generated_path(norm):
+        return "generated"
+    if _is_test_file(norm):
+        return "test"
+    low = norm.lower()
+    base = low.rsplit("/", 1)[-1]
+    if (
+        base in _CONFIG_EXACT_BASENAMES
+        or base.startswith((".env", ".eslintrc", ".prettierrc", "tsconfig."))
+        or re.search(r"(?:^|/)(?:config/|\.github/workflows/|\.vscode/|\.idea/)", low)
+        or re.search(r"config\.[a-z0-9]+$", base)
+    ):
+        return "config"
+    if low.endswith(_DOCS_STYLE_EXTS):
+        return "docs_style"
+    return "logic"
+
+
+def _repo_has_test_suite(repo_dir: Path, base_ref: str) -> bool:
+    """Return True if `base_ref` already tracks at least one test file."""
+    res = run_cmd(["git", "ls-tree", "-r", "--name-only", base_ref], cwd=repo_dir, timeout=5)
+    if res.returncode != 0:
+        return False
+    return any(_is_test_file(line.strip()) for line in res.stdout.splitlines() if line.strip())
 
 
 def _parse_semver_tuple(raw: str) -> Tuple[int, int, int]:
@@ -388,6 +431,14 @@ def collect_diff_summary(
         if len(parts) >= 2:
             status_map[parts[-1]] = parts[0]
 
+    breakdown_counts = {
+        "logic_files": 0, "logic_lines": 0,
+        "test_files": 0, "test_lines": 0,
+        "config_files": 0, "config_lines": 0,
+        "docs_style_files": 0, "docs_style_lines": 0,
+        "generated_files": 0,
+    }
+
     for line in numstat.stdout.splitlines():
         parts = line.split("\t")
         if len(parts) >= 3:
@@ -396,12 +447,19 @@ def collect_diff_summary(
             d = int(d_raw) if d_raw.isdigit() else 0
             added_total += a
             deleted_total += d
+            cat = classify_diff_file(path_str)
+            if cat == "generated":
+                breakdown_counts["generated_files"] += 1
+            else:
+                breakdown_counts[f"{cat}_files"] += 1
+                breakdown_counts[f"{cat}_lines"] += a + d
             files.append(
                 {
                     "path": path_str,
                     "status": status_map.get(path_str, "M"),
                     "added": a,
                     "deleted": d,
+                    "category": cat,
                 }
             )
 
@@ -422,6 +480,7 @@ def collect_diff_summary(
         "file_count": len(files),
         "added_lines": added_total,
         "deleted_lines": deleted_total,
+        "breakdown": breakdown_counts,
         "commits": [l.strip() for l in commits_res.stdout.splitlines() if l.strip()],
         "files": files,
         "round_delta": delta_info,
@@ -805,7 +864,13 @@ def _symlink_workspace_node_modules(repo_dir: Path, wt_dir: Path) -> None:
                     pass
 
 
-def _prepare_worktree_deps(repo_dir: Path, wt_dir: Path, changed_files: List[str], env: dict) -> None:
+def _prepare_worktree_deps(
+    repo_dir: Path,
+    wt_dir: Path,
+    changed_files: List[str],
+    env: dict,
+    ignore_scripts: bool = False,
+) -> None:
     for dep_name in ("vendor", ".venv"):
         src_dep = repo_dir / dep_name
         dst_dep = wt_dir / dep_name
@@ -819,8 +884,12 @@ def _prepare_worktree_deps(repo_dir: Path, wt_dir: Path, changed_files: List[str
     pnpm_bin = shutil.which("pnpm", path=env.get("PATH"))
     if uses_pnpm and pnpm_bin:
         for flag in ("--prefer-offline", "--offline"):
+            cmd_args = [pnpm_bin, "install", "--frozen-lockfile"]
+            if ignore_scripts:
+                cmd_args.append("--ignore-scripts")
+            cmd_args.append(flag)
             res = run_cmd(
-                [pnpm_bin, "install", "--frozen-lockfile", "--ignore-scripts", flag],
+                cmd_args,
                 cwd=wt_dir,
                 timeout=120,
                 env=env,
@@ -866,6 +935,7 @@ def build_sanitized_gate_env(
     base_env: Optional[Dict[str, str]] = None,
     gate_env_overrides: Optional[Dict[str, Any]] = None,
     node_bin_dir: Optional[Path] = None,
+    ignore_scripts: bool = False,
 ) -> Dict[str, str]:
     """Build a scrubbed subprocess environment using an explicit allowlist (strips host tokens/secrets)."""
     src = base_env if base_env is not None else os.environ
@@ -874,7 +944,8 @@ def build_sanitized_gate_env(
         if k.lower() in _SAFE_GATE_ENV_ALLOWLIST and v is not None:
             env[k] = str(v)
     env.setdefault("CI", "1")
-    env["npm_config_ignore_scripts"] = "true"
+    if ignore_scripts:
+        env["npm_config_ignore_scripts"] = "true"
     for ek, ev in (gate_env_overrides or {}).items():
         if ek and ev is not None:
             env[str(ek)] = str(ev)
@@ -886,8 +957,14 @@ def build_sanitized_gate_env(
 def detect_untrusted_execution_changes(
     changed_paths: List[str],
     diff_risk_result: Optional[Dict[str, Any]] = None,
+    trust_mode: str = "balanced",
 ) -> Dict[str, Any]:
-    """Detect MR edits to manifests, lifecycle scripts, or build/test configs that execute code during gates."""
+    """
+    Detect MR edits that execute code during install/build/test gates:
+    - `balanced` (default for internal repos): pauses ONLY on added `preinstall`/`postinstall` lifecycle scripts
+    - `strict`: pauses on any manifest, lock/config, CI, or build/test tooling edit
+    """
+    mode = "strict" if str(trust_mode).strip().lower() == "strict" else "balanced"
     lifecycle = any(
         f.get("rule") == "PKG_LIFECYCLE_SCRIPT_ADDED"
         for f in ((diff_risk_result or {}).get("findings") or [])
@@ -904,8 +981,10 @@ def detect_untrusted_execution_changes(
         )
         if is_hit and norm not in triggered_files:
             triggered_files.append(norm)
+    triggered = (lifecycle or bool(triggered_files)) if mode == "strict" else lifecycle
     return {
-        "triggered": lifecycle or bool(triggered_files),
+        "trust_mode": mode,
+        "triggered": triggered,
         "triggered_files": triggered_files,
         "lifecycle_script_detected": lifecycle,
     }
@@ -1000,23 +1079,30 @@ def run_worktree_verification(
         diff_risk_result = dr_future.result()
         context_radar_result = cr_future.result()
 
-    untrusted_exec = detect_untrusted_execution_changes(changed_paths, diff_risk_result)
+    trust_mode = str(review_cfg.get("execution_trust_mode") or "balanced").strip().lower()
+    if trust_mode not in ("balanced", "strict"):
+        trust_mode = "balanced"
+    ignore_scripts = trust_mode == "strict"
+
+    untrusted_exec = detect_untrusted_execution_changes(changed_paths, diff_risk_result, trust_mode=trust_mode)
     quality_results: List[Dict[str, Any]] = []
     node_bin_dir: Optional[Path] = None
 
     if static_only:
         execution_gate: Dict[str, Any] = {
             "status": "STATIC_ONLY",
+            "trust_mode": trust_mode,
             "reason": "Skipped install/build/test gates via --static-only.",
             "triggered_files": untrusted_exec["triggered_files"],
             "lifecycle_script_detected": untrusted_exec["lifecycle_script_detected"],
             "env_scrubbed": True,
-            "ignore_scripts": True,
+            "ignore_scripts": ignore_scripts,
         }
     elif untrusted_exec["triggered"] and not allow_untrusted_scripts and not explicit_cmds:
         files_preview = ", ".join(untrusted_exec["triggered_files"][:8]) or "package lifecycle script"
         execution_gate = {
             "status": "PAUSED",
+            "trust_mode": trust_mode,
             "reason": (
                 f"MR modifies build/manifest/tooling file(s): {files_preview} — skipped install/build/test "
                 "for reviewer safety. Audit the diff, then re-run with `--allow-untrusted-scripts` if safe."
@@ -1024,7 +1110,7 @@ def run_worktree_verification(
             "triggered_files": untrusted_exec["triggered_files"],
             "lifecycle_script_detected": untrusted_exec["lifecycle_script_detected"],
             "env_scrubbed": True,
-            "ignore_scripts": True,
+            "ignore_scripts": ignore_scripts,
         }
     else:
         wt_prefix = f"cr-wt-{repo_dir.name}-mr{iid or 'x'}-"
@@ -1043,9 +1129,10 @@ def run_worktree_verification(
             env = build_sanitized_gate_env(
                 gate_env_overrides=review_cfg.get("gate_env_overrides"),
                 node_bin_dir=node_bin_dir,
+                ignore_scripts=ignore_scripts,
             )
 
-            _prepare_worktree_deps(repo_dir, wt_dir, changed_paths, env)
+            _prepare_worktree_deps(repo_dir, wt_dir, changed_paths, env, ignore_scripts=ignore_scripts)
             _stage_safe_test_env_files(repo_dir, wt_dir, list(review_cfg.get("test_env_files") or []))
 
             targeted_specs = [] if (explicit_cmds or skip_tests) else _select_targeted_gates(review_cfg, changed_paths, wt_dir)
@@ -1084,12 +1171,13 @@ def run_worktree_verification(
 
         execution_gate = {
             "status": "RAN",
+            "trust_mode": trust_mode,
             "reason": "",
             "triggered_files": untrusted_exec["triggered_files"],
             "lifecycle_script_detected": untrusted_exec["lifecycle_script_detected"],
             "allow_untrusted_scripts": allow_untrusted_scripts,
             "env_scrubbed": True,
-            "ignore_scripts": True,
+            "ignore_scripts": ignore_scripts,
         }
 
     all_quality_pass = all(r["passed"] for r in quality_results)
@@ -1140,6 +1228,33 @@ def run_worktree_verification(
                 )
             diff_risk_result["findings"] = dr_findings
             diff_risk_result["warn_count"] = int(diff_risk_result.get("warn_count") or 0) + len(drift_paths[:20])
+
+    bd = diff_info.get("breakdown") or {}
+    if bd.get("logic_lines", 0) >= 50 and bd.get("test_files", 0) == 0 and _repo_has_test_suite(repo_dir, base_ref):
+        if diff_risk_result is None:
+            diff_risk_result = {
+                "engine": "standalone-fallback",
+                "passed": True,
+                "critical_count": 0,
+                "warn_count": 0,
+                "findings": [],
+            }
+        dr_findings = list(diff_risk_result.get("findings") or [])
+        dr_findings.append(
+            {
+                "rule": "NO_TEST_DELTA_ON_LOGIC_CHANGE",
+                "severity": "WARN",
+                "file": "(PR diff)",
+                "line": 0,
+                "snippet": "",
+                "message": (
+                    f"{bd['logic_lines']} logic line(s) changed across {bd['logic_files']} file(s) "
+                    "with 0 test file changes in a repo that has tests; verify unit/regression test coverage."
+                ),
+            }
+        )
+        diff_risk_result["findings"] = dr_findings
+        diff_risk_result["warn_count"] = int(diff_risk_result.get("warn_count") or 0) + 1
 
     diff_risk_pass = bool(diff_risk_result["passed"]) if diff_risk_result else True
     overall_pass = bool(merge_info["clean"] and hygiene_info["passed"] and diff_risk_pass and all_quality_pass)

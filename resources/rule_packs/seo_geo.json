@@ -1,0 +1,188 @@
+{
+  "name": "seo_geo",
+  "description": "Technical SEO, structured data (JSON-LD), and GEO / AI search discoverability warnings",
+  "stack_match": [
+    "Shopify OS 2.0",
+    "Magento 2 / Adobe Commerce",
+    "BigCommerce Stencil",
+    "Next.js / React",
+    "Vue / Nuxt",
+    "React",
+    "Node / TypeScript",
+    "Laravel / PHP",
+    "PHP"
+  ],
+  "generated_artifact_patterns": [],
+  "rules": [
+    {
+      "id": "SEO_NOINDEX_DIRECTIVE",
+      "path_glob": [
+        "*.html",
+        "*.liquid",
+        "*.tsx",
+        "*.jsx",
+        "*.vue",
+        "*.svelte",
+        "*.astro",
+        "*.php",
+        "*.phtml",
+        "*.twig",
+        "*.hbs",
+        "*.ts",
+        "*.js",
+        "*next.config*",
+        "*nuxt.config*",
+        "*vercel.json",
+        "*_headers*",
+        "*robots*"
+      ],
+      "pattern": "(?i)(?:<meta\\b[^>]*\\bname\\s*=\\s*['\"](?:robots|googlebot)['\"][^>]*\\bnoindex\\b|X-Robots-Tag['\":\\s=]+[^,\\n;]*\\bnoindex\\b|\\brobots\\s*:\\s*\\{[^}]*\\bindex\\s*:\\s*false\\b)",
+      "message": "`noindex` directive added (`meta robots`, `X-Robots-Tag`, or framework `robots.index: false`); verify it is gated to staging/private routes and will not de-index production pages.",
+      "severity": "WARN"
+    },
+    {
+      "id": "SEO_ROBOTS_DISALLOW_ALL",
+      "path_glob": [
+        "*robots.txt",
+        "*robots.ts",
+        "*robots.js",
+        "*robots.mjs",
+        "*robots.php",
+        "*robots.liquid"
+      ],
+      "pattern": "(?i)(?:^\\s*Disallow\\s*:\\s*/\\s*$|disallow\\s*:\\s*['\"]/\\s*['\"]|disallow\\s*:\\s*\\[\\s*['\"]/\\s*['\"]\\s*\\])",
+      "message": "`Disallow: /` blocks all crawlers from the site root; verify this only applies to non-production environments or intentionally restricted bots.",
+      "severity": "WARN"
+    },
+    {
+      "id": "GEO_AI_CRAWLER_BLOCKED",
+      "path_glob": [
+        "*robots.txt",
+        "*robots.ts",
+        "*robots.js",
+        "*robots.mjs",
+        "*robots.php",
+        "*robots.liquid",
+        "*_headers*",
+        "*wrangler*",
+        "*cloudflare*",
+        "*middleware*"
+      ],
+      "pattern": "(?i)\\b(?:GPTBot|OAI-SearchBot|ChatGPT-User|ClaudeBot|Claude-Web|anthropic-ai|PerplexityBot|Perplexity-User|Google-Extended|Applebot-Extended|CCBot|Bytespider)\\b",
+      "message": "AI crawler user-agent rule detected (`GPTBot`/`OAI-SearchBot`/`ClaudeBot`/`PerplexityBot`/etc.); confirm whether blocking vs allowing AI search/citation indexing matches business GEO policy.",
+      "severity": "WARN"
+    },
+    {
+      "id": "SEO_CANONICAL_RELATIVE_OR_EMPTY",
+      "path_glob": [
+        "*.html",
+        "*.liquid",
+        "*.tsx",
+        "*.jsx",
+        "*.vue",
+        "*.svelte",
+        "*.astro",
+        "*.php",
+        "*.phtml",
+        "*.twig",
+        "*.hbs"
+      ],
+      "pattern": "(?i)<link\\b[^>]*\\brel\\s*=\\s*['\"]canonical['\"][^>]*\\bhref\\s*=\\s*['\"](?:/[^'\"]*|#?|\\s*)['\"]",
+      "message": "Canonical `<link rel=\"canonical\">` uses an empty, `#`, or relative/protocol-relative `href`; use a full absolute HTTPS URL without tracking query params.",
+      "severity": "WARN"
+    },
+    {
+      "id": "SEO_IMG_MISSING_ALT",
+      "path_glob": [
+        "*.html",
+        "*.liquid",
+        "*.tsx",
+        "*.jsx",
+        "*.vue",
+        "*.svelte",
+        "*.astro",
+        "*.php",
+        "*.phtml",
+        "*.twig",
+        "*.hbs"
+      ],
+      "pattern": "(?i)<img\\b(?![^>]*?(?:\\balt\\s*=|\\{\\.\\.\\.|\\bv-bind\\b))[^>]*>",
+      "message": "`<img>` tag missing `alt` attribute; add descriptive `alt` text for SEO/GEO image indexing and a11y (or `alt=\"\"` for decorative images).",
+      "severity": "WARN"
+    },
+    {
+      "id": "SEO_LCP_HERO_LAZY_LOAD",
+      "path_glob": [
+        "*.html",
+        "*.liquid",
+        "*.tsx",
+        "*.jsx",
+        "*.vue",
+        "*.svelte",
+        "*.astro",
+        "*.php",
+        "*.phtml",
+        "*.twig",
+        "*.hbs"
+      ],
+      "pattern": "(?i)<(?:img|Image)\\b(?=[^>]*\\bloading\\s*=\\s*['\"]lazy['\"])(?=[^>]*\\b(?:fetchpriority\\s*=\\s*['\"]high['\"]|priority\\b))[^>]*>",
+      "message": "Contradictory `loading=\"lazy\"` with `fetchpriority=\"high\"`/`priority` on image; remove `loading=\"lazy\"` on above-the-fold LCP hero images.",
+      "severity": "WARN"
+    },
+    {
+      "id": "SEO_JSONLD_HTTP_CONTEXT",
+      "path_glob": [
+        "*.html",
+        "*.liquid",
+        "*.tsx",
+        "*.jsx",
+        "*.vue",
+        "*.svelte",
+        "*.astro",
+        "*.php",
+        "*.phtml",
+        "*.twig",
+        "*.hbs",
+        "*.ts",
+        "*.js",
+        "*.json"
+      ],
+      "pattern": "['\"]@context['\"]\\s*:\\s*['\"]http://schema\\.org/?['\"]",
+      "message": "JSON-LD `@context` uses insecure `http://schema.org`; prefer `\"https://schema.org\"` and validate structured data properties.",
+      "severity": "WARN"
+    },
+    {
+      "id": "SEO_HREFLANG_INVALID_LOCALE",
+      "path_glob": [
+        "*.html",
+        "*.liquid",
+        "*.tsx",
+        "*.jsx",
+        "*.vue",
+        "*.svelte",
+        "*.astro",
+        "*.php",
+        "*.phtml",
+        "*.twig",
+        "*.hbs"
+      ],
+      "pattern": "(?i)\\bhreflang\\s*=\\s*['\"][a-z]{2,3}_[a-z0-9]+['\"]",
+      "message": "`hreflang` uses an underscore locale code (e.g. `en_US`); use hyphenated BCP-47 format (e.g. `en-US` or `vi-VN`).",
+      "severity": "WARN"
+    },
+    {
+      "id": "GEO_CLIENT_ONLY_SEO_METADATA",
+      "path_glob": [
+        "*.ts",
+        "*.tsx",
+        "*.js",
+        "*.jsx",
+        "*.vue",
+        "*.svelte"
+      ],
+      "pattern": "(?:querySelector\\(\\s*['\"](?:meta\\[name=[\"']description[\"']\\]|link\\[rel=[\"']canonical[\"']\\]|script\\[type=[\"']application/ld\\+json[\"']\\])['\"]\\s*\\)|\\.type\\s*=\\s*['\"]application/ld\\+json['\"])",
+      "message": "SEO/GEO metadata (`description`, `canonical`, or JSON-LD) mutated client-side via DOM API; render in SSR/HTML head so search and AI crawlers ingest it without JS execution.",
+      "severity": "WARN"
+    }
+  ]
+}

@@ -103,8 +103,7 @@ def is_ignored_path(file_path: str) -> bool:
     norm = file_path.replace("\\", "/")
     if norm.lower().endswith(IGNORED_EXTS):
         return True
-    base = os.path.basename(norm)
-    if base.startswith("test_") or ".spec." in base or ".test." in base:
+    if _is_test_file(norm):
         return True
     parts = [p for p in norm.split("/") if p]
     return any(seg in IGNORED_DIRS for seg in parts[:-1])
@@ -395,10 +394,13 @@ def load_builtin_rule_packs(
 STRUCTURAL_PACK_EXTS = (".json", ".jsonc", ".yml", ".yaml", ".sql")
 
 
+_TEST_SUFFIX_RE = re.compile(r"_test\.[a-z0-9]+$")
+
+
 def _is_test_file(file_path: str) -> bool:
     norm = file_path.replace("\\", "/").lower()
     base = os.path.basename(norm)
-    if base.startswith("test_") or ".spec." in base or ".test." in base:
+    if base.startswith("test_") or ".spec." in base or ".test." in base or _TEST_SUFFIX_RE.search(base):
         return True
     parts = [p for p in norm.split("/") if p]
     return any(seg in {"tests", "__tests__", "test", "spec"} for seg in parts[:-1])
@@ -793,6 +795,69 @@ def _merge_extra(result: Dict[str, Any], extra: List[Dict[str, Any]]) -> Dict[st
     return merged
 
 
+ORM_RAW_SQL_RE = re.compile(
+    r"""(?:\$(?:query|execute)RawUnsafe\s*\(\s*(?:`[^`]*\$\{|["'][^"']*["']\s*\+)|\bDB::(?:raw|select|statement|unprepared)\s*\(\s*"[^"]*\$|\btext\s*\(\s*f["']|(?:\.extra\s*\([^)]*f["']|\bRawSQL\s*\(\s*f["'])|\bFromSqlRaw\s*\(\s*\$")"""
+)
+ASYNC_DEF_RE = re.compile(r"^\s*async\s+def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(")
+ASYNC_OFFLOAD_RE = re.compile(r"\b(?:to_thread|run_in_executor|run_in_threadpool)\s*\(")
+PYTHON_BLOCKING_CALL_RE = re.compile(
+    r"\b(?:requests\.(?:get|post|put|patch|delete|head|request)|time\.sleep|urllib\.request\.urlopen)\s*\("
+)
+
+
+def scan_orm_and_async_risks(added_lines: Dict[str, List[Tuple[int, str]]]) -> List[Dict[str, Any]]:
+    """Detect interpolated ORM raw-SQL escape hatches and blocking I/O inside Python `async def`."""
+    findings: List[Dict[str, Any]] = []
+    for file_path, numbered in sorted(added_lines.items()):
+        if is_ignored_path(file_path):
+            continue
+        is_python = file_path.lower().endswith(".py")
+        async_def_indent: Optional[int] = None
+
+        for ln, raw_txt in numbered:
+            stripped = raw_txt.strip()
+            if not stripped or stripped.startswith(("//", "#", "/*", "*")):
+                continue
+
+            indent = len(raw_txt) - len(raw_txt.lstrip(" \t"))
+            if is_python:
+                if ASYNC_DEF_RE.match(raw_txt):
+                    async_def_indent = indent
+                elif async_def_indent is not None and indent <= async_def_indent:
+                    async_def_indent = None
+
+            if any(tok in raw_txt for tok in SUPPRESS_TOKENS):
+                continue
+
+            if ORM_RAW_SQL_RE.search(stripped):
+                findings.append({
+                    "rule": "ORM_RAW_SQL_INTERPOLATION",
+                    "severity": "CRITICAL",
+                    "file": file_path,
+                    "line": ln,
+                    "snippet": stripped[:120],
+                    "message": "Interpolated ORM raw-SQL escape hatch bypasses parameterization; use bound parameters or safe tagged queries.",
+                })
+
+            if (
+                is_python
+                and async_def_indent is not None
+                and indent > async_def_indent
+                and not ASYNC_OFFLOAD_RE.search(stripped)
+                and PYTHON_BLOCKING_CALL_RE.search(stripped)
+            ):
+                findings.append({
+                    "rule": "ASYNC_BLOCKING_IO_PYTHON",
+                    "severity": "WARN",
+                    "file": file_path,
+                    "line": ln,
+                    "snippet": stripped[:120],
+                    "message": "Blocking I/O or sleep (`requests`/`time.sleep`/`urlopen`) inside `async def` stalls the event loop; use `httpx.AsyncClient` or `asyncio.to_thread`.",
+                })
+
+    return findings
+
+
 def scan_diff_risks(
     repo_dir: Path,
     base_ref: str,
@@ -814,6 +879,7 @@ def scan_diff_risks(
     extra.extend(scan_test_integrity(file_lines, removed_lines))
     extra.extend(scan_dependency_manifests(file_lines))
     extra.extend(scan_prompt_injection_lines(file_lines))
+    extra.extend(scan_orm_and_async_risks(file_lines))
 
     delegated = _delegate_to_process_task(repo_dir, base_ref, head_sha)
     if delegated is not None:

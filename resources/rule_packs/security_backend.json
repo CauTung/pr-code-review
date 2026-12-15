@@ -21,7 +21,7 @@
     {
       "id": "CORS_WILDCARD_ORIGIN",
       "path_glob": ["*.ts", "*.js", "*.py", "*.php", "*.go"],
-      "pattern": "(?:origin\\s*:\\s*(?:true|['\"]\\*['\"])|Access-Control-Allow-Origin['\",\\s:]+\\*)",
+      "pattern": "(?:origin\\s*:\\s*(?:true|['\"]\\*['\"])|allow_origins\\s*=\\s*\\[\\s*['\"]\\*['\"]\\s*\\]|CORS_ALLOW_ALL_ORIGINS\\s*=\\s*True|Access-Control-Allow-Origin['\",\\s:]+\\*)",
       "message": "Permissive CORS `origin: true` or `*` weakens origin isolation; pin explicit trusted HTTPS origins.",
       "severity": "CRITICAL"
     },

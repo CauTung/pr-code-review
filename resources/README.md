@@ -11,7 +11,8 @@ resources/
 │   ├── backend_api.json
 │   ├── security_backend.json
 │   ├── iac_and_edge.json
-│   └── database_migrations.json
+│   ├── database_migrations.json
+│   └── seo_geo.json
 ├── templates/                # SSOT draft templates loaded by findings.py & clickup_bridge.py
 │   ├── findings.md
 │   ├── gitlab_review.md

@@ -26,10 +26,31 @@ import re
 import subprocess
 from typing import Any, Dict, List, Set, Tuple
 
-from diff_risk_audit import extract_added_hunks, is_ignored_path
+from diff_risk_audit import _is_test_file, extract_added_hunks, is_ignored_path
 
 STYLE_EXTS = (".css", ".scss", ".sass", ".less", ".vue", ".svelte", ".liquid")
 MARKUP_EXTS = (".html", ".liquid", ".vue", ".svelte", ".jsx", ".tsx", ".phtml", ".blade.php", ".hbs")
+CODE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".php", ".go", ".rb", ".rs", ".java", ".kt", ".cs", ".swift", ".dart")
+
+_GENERIC_HELPER_NAMES = {
+    "render", "setup", "handler", "handle", "index", "create", "update", "delete",
+    "remove", "store", "fetch", "parse", "format", "validate", "build", "check",
+    "reset", "close", "mount", "unmount", "submit", "change", "click", "execute",
+    "process", "resolve", "transform", "register", "bootstrap", "configure",
+    "initialize", "teardown", "cleanup", "middleware", "constructor", "default",
+    "loader", "action", "metadata", "generatemetadata", "getserversideprops", "getstaticprops",
+}
+_SHARED_UTIL_PATH_RE = re.compile(
+    r"(?:^|/)(?:utils?|helpers?|shared|common|lib|core|support)(?:/|[._-])",
+    re.IGNORECASE,
+)
+_JS_FUNC_DEF_RE = re.compile(r"\b(?:export\s+)?(?:async\s+)?function\s+([a-z][A-Za-z0-9_]{4,})\s*\(")
+_JS_ARROW_DEF_RE = re.compile(
+    r"\b(?:export\s+)?(?:const|let)\s+([a-z][A-Za-z0-9_]{4,})\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_][A-Za-z0-9_]*)\s*=>"
+)
+_PY_DEF_RE = re.compile(r"^\s*(?:async\s+)?def\s+([a-z][a-z0-9_]{4,})\s*\(")
+_GO_FUNC_DEF_RE = re.compile(r"^func\s+([A-Za-z][A-Za-z0-9_]{4,})\s*\(")
+_HELPER_LINE_RE = re.compile(r"\b(?:function|def|func|const|let)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
 
 CUSTOM_EVENT_RE = re.compile(
     r"""(?:new\s+CustomEvent\s*\(\s*['"]([A-Za-z0-9_:.-]{3,60})['"]|(?:addEventListener|dispatchEvent|\$emit)\s*\(\s*['"]([A-Za-z0-9_.-]+:[A-Za-z0-9_:.-]+)['"])"""
@@ -104,6 +125,86 @@ def _git_grep_external_files(
         if len(hits) >= limit:
             break
     return [{"file": h} for h in hits]
+
+
+def _extract_added_helper_defs(
+    added_hunks: Dict[str, List[Tuple[int, str]]],
+) -> List[Tuple[str, str]]:
+    """Extract newly added non-trivial helper/function definitions `(name, file_path)`."""
+    candidates: List[Tuple[str, str]] = []
+    seen_names: Set[str] = set()
+    for file_path, numbered_lines in sorted(added_hunks.items()):
+        norm = file_path.replace("\\", "/")
+        if is_ignored_path(norm) or _is_test_file(norm):
+            continue
+        if not norm.lower().endswith(CODE_EXTS):
+            continue
+        for _, raw_txt in numbered_lines:
+            stripped = raw_txt.strip()
+            if not stripped or stripped.startswith(("//", "#", "/*", "*")):
+                continue
+            for pat in (_JS_FUNC_DEF_RE, _JS_ARROW_DEF_RE, _PY_DEF_RE, _GO_FUNC_DEF_RE):
+                m = pat.search(raw_txt)
+                if not m:
+                    continue
+                fn_name = m.group(1)
+                if fn_name in seen_names or fn_name.lower() in _GENERIC_HELPER_NAMES:
+                    continue
+                seen_names.add(fn_name)
+                candidates.append((fn_name, file_path))
+                if len(candidates) >= 15:
+                    return candidates
+    return candidates
+
+
+def _git_grep_duplicate_helpers(
+    repo_dir: Path,
+    base_ref: str,
+    candidates: List[Tuple[str, str]],
+    exclude_set: Set[str],
+    limit: int = 10,
+) -> List[Dict[str, str]]:
+    """Locate existing shared/util definitions on `base_ref` that match newly added helpers."""
+    if not candidates:
+        return []
+    added_in_map = {name: fp for name, fp in candidates}
+    names_alt = "|".join(re.escape(name) for name, _ in candidates)
+    pattern = f"(function|def|func|const|let)[[:space:]]+({names_alt})([[:space:]]*[(]|[[:space:]]*=)"
+    cmd = ["git", "-C", str(repo_dir), "grep", "-n", "-E", pattern, base_ref]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+    except Exception:
+        return []
+    if res.returncode not in (0, 1):
+        return []
+
+    prefix = f"{base_ref}:"
+    dupes: List[Dict[str, str]] = []
+    seen_pairs: Set[Tuple[str, str]] = set()
+    for raw in res.stdout.splitlines():
+        rest = raw[len(prefix):] if raw.startswith(prefix) else raw
+        parts = rest.split(":", 2)
+        if len(parts) < 3:
+            continue
+        path_part, _, line_body = parts
+        if path_part in exclude_set:
+            continue
+        if path_part.startswith(("tasks/", "docs/", "tests/", "__tests__/", "test/", "spec/", "node_modules/", "vendor/", ".")) or _is_test_file(path_part):
+            continue
+        if not _SHARED_UTIL_PATH_RE.search(path_part):
+            continue
+        for m in _HELPER_LINE_RE.finditer(line_body):
+            fn_name = m.group(1)
+            if fn_name in added_in_map and (fn_name, path_part) not in seen_pairs:
+                seen_pairs.add((fn_name, path_part))
+                dupes.append({
+                    "name": fn_name,
+                    "added_in": added_in_map[fn_name],
+                    "existing_on_target": path_part,
+                })
+                if len(dupes) >= limit:
+                    return dupes
+    return dupes
 
 
 def scan_context_radar(
@@ -216,10 +317,13 @@ def scan_context_radar(
     comp_tokens = _derive_component_tokens(changed_files)
     sibling_callers = _git_grep_external_files(repo_dir, base_ref, comp_tokens, changed_set, limit=10)
     event_peers = _git_grep_external_files(repo_dir, base_ref, sorted(custom_events), changed_set, limit=10)
+    helper_candidates = _extract_added_helper_defs(added_hunks)
+    duplicate_helpers = _git_grep_duplicate_helpers(repo_dir, base_ref, helper_candidates, changed_set, limit=10)
 
     return {
         "custom_events_touched": sorted(custom_events),
         "sibling_callers_on_target": [x["file"] for x in sibling_callers],
         "event_contract_peers_on_target": [x["file"] for x in event_peers],
+        "potential_duplicate_helpers": duplicate_helpers,
         "ui_a11y_hints": dedup_hints[:20],
     }

@@ -116,6 +116,18 @@
     ]
   },
   {
+    "id": "seo_and_geo_discoverability",
+    "priority": 55,
+    "surface": "SEO, structured data (JSON-LD) & GEO / AI search discoverability",
+    "path_hints": ["robots", "sitemap", "llms.txt", "llms-full.txt", "seo", "metadata.", "open-graph", "opengraph", "json-ld", "jsonld", "structured-data", "theme.liquid"],
+    "content_hints": ["rel=[\"']canonical[\"']|name=[\"']robots[\"']|X-Robots-Tag|hreflang|application/ld\\+json|generateMetadata|useSeoMeta|og:title|GPTBot|OAI-SearchBot|ClaudeBot|PerplexityBot|llms\\.txt"],
+    "probes": [
+      "Raw HTML / no-JS check (`curl -s <URL>`): verify `<title>`, `<meta name=\"description\">`, `<link rel=\"canonical\">`, `<h1>`, primary body copy, and `<script type=\"application/ld+json\">` exist in SSR HTML rather than client-only hydration",
+      "Indexing & redirect check: confirm production routes do NOT emit `noindex` or `Disallow: /`, canonical points to absolute HTTPS without tracking params, `hreflang` pairs are reciprocal with `x-default`, and permanent URL moves use `301`/`308`",
+      "GEO / AI crawler check: confirm `robots.txt` rules match business intent for AI search/citation bots (`OAI-SearchBot`, `PerplexityBot`, `ClaudeBot`, `GPTBot`), `llms.txt` (if present) stays synced with canonical URLs, and JSON-LD entities (`Organization`/`Product`/`Article`/`FAQPage`) validate cleanly"
+    ]
+  },
+  {
     "id": "css_containment",
     "priority": 60,
     "surface": "Untrusted HTML/CSS scoping & sanitizer",

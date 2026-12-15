@@ -687,7 +687,13 @@ def _print_verify_summary(r: Dict[str, Any], compact_files: bool = False) -> Non
     if eg.get("status") in ("PAUSED", "STATIC_ONLY"):
         print(f"Execution Gate: [!] {eg['status']} — {eg.get('reason') or 'skipped'}")
     print(f"Mergeability  : {'CLEAN (0 conflicts)' if m['clean'] else 'CONFLICTS: ' + '; '.join(m['conflicts'])}")
-    print(f"Diff Summary  : {diff['file_count']} files (+{diff['added_lines']} / -{diff['deleted_lines']})")
+    bd = diff.get("breakdown") or {}
+    bd_suffix = (
+        f" [logic={bd.get('logic_files', 0)}, test={bd.get('test_files', 0)}, config={bd.get('config_files', 0)}]"
+        if bd
+        else ""
+    )
+    print(f"Diff Summary  : {diff['file_count']} files (+{diff['added_lines']} / -{diff['deleted_lines']}){bd_suffix}")
     if diff.get("round_delta"):
         rd = diff["round_delta"]
         print(f"Round Delta   : since {rd['since_sha'][:8]} -> {len(rd['commits'])} commits, {len(rd['changed_files'])} files")
@@ -731,13 +737,19 @@ def _print_verify_summary(r: Dict[str, Any], compact_files: bool = False) -> Non
         callers = cr.get("sibling_callers_on_target") or []
         ev_peers = cr.get("event_contract_peers_on_target") or []
         evs = cr.get("custom_events_touched") or []
+        dup_helpers = cr.get("potential_duplicate_helpers") or []
         hints = cr.get("ui_a11y_hints") or []
-        if callers or ev_peers or evs or hints:
+        if callers or ev_peers or evs or dup_helpers or hints:
             print("Reviewer Radar:")
             if callers:
                 print(f"  Sibling Callers : {', '.join(callers[:6])}")
             if evs:
                 print(f"  Custom Events   : {', '.join(evs[:6])}" + (f" (peers: {', '.join(ev_peers[:5])})" if ev_peers else ""))
+            if dup_helpers:
+                items_str = ", ".join(
+                    f"`{d['name']}` ({d['added_in']} vs {d['existing_on_target']})" for d in dup_helpers[:5]
+                )
+                print(f"  Reuse / Dupes   : {items_str}")
             for h_item in hints[:8]:
                 print(f"  - [{h_item['category']}] {h_item['file']}:{h_item['line']} — {h_item['detail']}")
     if r.get("adversarial_probes"):
