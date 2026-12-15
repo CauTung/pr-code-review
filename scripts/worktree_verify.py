@@ -29,10 +29,15 @@ from typing import Any, Dict, List, Optional, Tuple
 from context_radar import scan_context_radar
 from diff_risk_audit import (
     _is_test_file,
+    _merge_extra,
     _path_matches,
     detect_scope_drift,
     extract_diff_hunks,
+    scan_added_lines,
     scan_diff_risks,
+    scan_extra_rules,
+    scan_orm_and_async_risks,
+    scan_transitive_import_rules,
 )
 from env_paths import resolve_forbidden_identity_terms, resolve_process_task_root, resolve_review_settings
 from findings import (
@@ -1283,6 +1288,377 @@ def run_worktree_verification(
     }
     receipt["verification_block"] = render_verification_block(receipt)
 
+    if receipt_path:
+        receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        receipt_path.write_text(json.dumps(mask_obj(receipt), indent=2, ensure_ascii=False), encoding="utf-8")
+
+    return receipt
+
+
+_DEP_AUDIT_SEVERITY_RANK = {"critical": 0, "high": 1, "moderate": 2, "medium": 2, "low": 3, "info": 4}
+_AUDIT_TEXT_SKIP_EXTS = (
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".svg",
+    ".woff", ".woff2", ".ttf", ".eot", ".pdf", ".zip", ".tar", ".gz",
+    ".mp4", ".mov", ".webm", ".mp3", ".wav", ".lock", ".map",
+)
+
+
+def _parse_advisories_json(tool: str, raw_stdout: str) -> Optional[Tuple[Dict[str, int], List[Dict[str, str]]]]:
+    counts = {"critical": 0, "high": 0, "moderate": 0, "low": 0, "total": 0}
+    advisories_out: List[Dict[str, str]] = []
+    txt = (raw_stdout or "").strip()
+    if not txt:
+        return None
+
+    if tool == "yarn":
+        for line in txt.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if obj.get("type") == "auditAdvisory":
+                adv = (obj.get("data") or {}).get("advisory") or {}
+                sev = str(adv.get("severity") or "low").lower()
+                advisories_out.append({
+                    "severity": sev,
+                    "module": str(adv.get("module_name") or ""),
+                    "vulnerable_versions": str(adv.get("vulnerable_versions") or ""),
+                    "patched_versions": str(adv.get("patched_versions") or ""),
+                    "title": str(adv.get("title") or "")[:120],
+                })
+            elif obj.get("type") == "auditSummary":
+                v = ((obj.get("data") or {}).get("vulnerabilities") or {})
+                for k in ("critical", "high", "moderate", "low"):
+                    counts[k] = int(v.get(k) or 0)
+        counts["total"] = sum(counts[k] for k in ("critical", "high", "moderate", "low"))
+        advisories_out.sort(key=lambda a: _DEP_AUDIT_SEVERITY_RANK.get(a["severity"], 9))
+        return counts, advisories_out[:15]
+
+    idx = txt.find("{")
+    if idx < 0:
+        return None
+    try:
+        data = json.loads(txt[idx:])
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    if "error" in data and "advisories" not in data and "vulnerabilities" not in data:
+        return None
+
+    if isinstance(data.get("advisories"), dict):
+        for adv in data["advisories"].values():
+            if not isinstance(adv, dict):
+                continue
+            sev = str(adv.get("severity") or "low").lower()
+            if sev == "medium":
+                sev = "moderate"
+            advisories_out.append({
+                "severity": sev,
+                "module": str(adv.get("module_name") or adv.get("package") or ""),
+                "vulnerable_versions": str(adv.get("vulnerable_versions") or adv.get("affected_versions") or ""),
+                "patched_versions": str(adv.get("patched_versions") or ""),
+                "title": str(adv.get("title") or "")[:120],
+            })
+    elif isinstance(data.get("vulnerabilities"), dict):
+        for pkg, info in data["vulnerabilities"].items():
+            if not isinstance(info, dict):
+                continue
+            sev = str(info.get("severity") or "low").lower()
+            if sev == "medium":
+                sev = "moderate"
+            title = ""
+            via = info.get("via") or []
+            if isinstance(via, list):
+                for v in via:
+                    if isinstance(v, dict) and v.get("title"):
+                        title = str(v["title"])
+                        break
+            advisories_out.append({
+                "severity": sev,
+                "module": str(info.get("name") or pkg),
+                "vulnerable_versions": str(info.get("range") or ""),
+                "patched_versions": str((info.get("fixAvailable") or {}).get("version") or "") if isinstance(info.get("fixAvailable"), dict) else ("available" if info.get("fixAvailable") else ""),
+                "title": (title or f"Vulnerable {pkg}")[:120],
+            })
+
+    meta_vulns = ((data.get("metadata") or {}).get("vulnerabilities") or {})
+    if isinstance(meta_vulns, dict) and meta_vulns:
+        for k in ("critical", "high", "moderate", "low"):
+            counts[k] = int(meta_vulns.get(k) or 0)
+        if "medium" in meta_vulns and not counts["moderate"]:
+            counts["moderate"] = int(meta_vulns.get("medium") or 0)
+    else:
+        for adv in advisories_out:
+            s = adv["severity"]
+            if s in counts:
+                counts[s] += 1
+    counts["total"] = sum(counts[k] for k in ("critical", "high", "moderate", "low"))
+    advisories_out.sort(key=lambda a: _DEP_AUDIT_SEVERITY_RANK.get(a["severity"], 9))
+    return counts, advisories_out[:15]
+
+
+def run_dependency_audit(
+    repo_dir: Path,
+    env: Optional[Dict[str, str]] = None,
+    timeout: int = 60,
+) -> Dict[str, Any]:
+    """Run lockfile dependency audit (`pnpm`/`npm`/`yarn`/`composer`) and parse severity counts."""
+    candidates: List[Tuple[str, str, List[str]]] = [
+        ("pnpm-lock.yaml", "pnpm", ["pnpm", "audit", "--json"]),
+        ("package-lock.json", "npm", ["npm", "audit", "--json"]),
+        ("yarn.lock", "yarn", ["yarn", "audit", "--json"]),
+        ("composer.lock", "composer", ["composer", "audit", "--format=json"]),
+    ]
+    chosen: Optional[Tuple[str, List[str]]] = None
+    for lock_name, tool, cmd in candidates:
+        if (repo_dir / lock_name).is_file():
+            chosen = (tool, cmd)
+            break
+
+    empty_counts = {"critical": 0, "high": 0, "moderate": 0, "low": 0, "total": 0}
+    if not chosen:
+        return {"status": "SKIPPED", "tool": None, "counts": empty_counts, "top_advisories": [], "reason": "No supported lockfile found."}
+
+    tool, cmd = chosen
+    exec_env = env
+    if exec_env is None:
+        node_bin = resolve_node_bin_dir(repo_dir)
+        exec_env = build_sanitized_gate_env(node_bin_dir=node_bin)
+
+    exe = shutil.which(cmd[0], path=exec_env.get("PATH")) or shutil.which(cmd[0])
+    if not exe:
+        return {"status": "NOT_RUN", "tool": tool, "counts": empty_counts, "top_advisories": [], "reason": f"`{cmd[0]}` executable not found."}
+
+    try:
+        proc = subprocess.run([exe, *cmd[1:]], cwd=str(repo_dir), capture_output=True, text=True, timeout=timeout, env=exec_env)
+    except Exception as exc:
+        return {"status": "NOT_RUN", "tool": tool, "counts": empty_counts, "top_advisories": [], "reason": mask_secrets(str(exc)[:240])}
+
+    parsed = _parse_advisories_json(tool, proc.stdout)
+    if parsed is None:
+        err_msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[-1:]
+        return {
+            "status": "NOT_RUN",
+            "tool": tool,
+            "counts": empty_counts,
+            "top_advisories": [],
+            "reason": mask_secrets((err_msg[0] if err_msg else "Audit returned non-JSON output.")[:240]),
+        }
+
+    counts, top_advisories = parsed
+    return {"status": "RAN", "tool": tool, "counts": counts, "top_advisories": top_advisories, "reason": ""}
+
+
+def _suggest_audit_slices(paths: List[str]) -> Dict[str, List[str]]:
+    """Group scoped paths into domain slices for multi-subagent parallel full-read audits."""
+    slices: Dict[str, List[str]] = {
+        "auth_session": [],
+        "payments_ledger": [],
+        "storage_media": [],
+        "injection_sanitizers_workers": [],
+        "frontend_boundaries": [],
+        "iac_edge_headers": [],
+        "other": [],
+    }
+    for p in paths:
+        low = p.lower().replace("\\", "/")
+        if any(k in low for k in ("sst.config", "infra/", "wrangler.", "cloudflare", ".gitlab-ci", ".github/workflows", "ops/iam", "lightsail", "terraform", ".tf", "nginx")):
+            slices["iac_edge_headers"].append(p)
+        elif any(k in low for k in ("/auth", "guard", "policy", "policies", "route-policies", "rate-limit", "rate_limit", "session", "/users/")):
+            slices["auth_session"].append(p)
+        elif any(k in low for k in ("payment", "billing", "checkout", "webhook", "ipn", "refund", "payout", "withdraw", "booking", "fee-config", "ledger", "escrow")):
+            slices["payments_ledger"].append(p)
+        elif any(k in low for k in ("storage", "upload", "presign", "avatar", "document", "media", "complaint", "onboarding", "redact")):
+            slices["storage_media"].append(p)
+        elif any(k in low for k in ("sanitize", "/content/", "sql", "geocod", "routing", "jobs/", "worker", "cron", "lambda", "migrations/")):
+            slices["injection_sanitizers_workers"].append(p)
+        elif any(k in low for k in ("proxy.ts", "middleware", "next.config", "instrumentation", "app/api/", "src/app/", "components/", "features/", ".tsx", ".jsx", ".vue", ".svelte")):
+            slices["frontend_boundaries"].append(p)
+        else:
+            slices["other"].append(p)
+    return {k: v for k, v in slices.items() if v}
+
+
+def _load_safe_env_dict(repo_dir: Path, test_env_files: List[object]) -> Dict[str, str]:
+    loaded: Dict[str, str] = {}
+    for raw_rel in test_env_files or []:
+        rel_str = str(raw_rel or "").replace("\\", "/").strip()
+        if not rel_str or rel_str.startswith("/") or ".." in Path(rel_str).parts:
+            continue
+        base = Path(rel_str).name
+        if not _SAFE_TEST_ENV_NAME_RE.match(base) or any(tok in rel_str.lower() for tok in ("prod", "live", "staging")):
+            continue
+        fp = repo_dir / rel_str
+        if not fp.is_file():
+            continue
+        try:
+            for line in fp.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                if s.startswith("export "):
+                    s = s[7:].strip()
+                k, v = s.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k:
+                    loaded[k] = v
+        except Exception:
+            pass
+    return loaded
+
+
+def run_repo_audit(
+    repo_dir: Path,
+    paths: Optional[List[str]] = None,
+    critical_only: bool = False,
+    run_gates: bool = False,
+    dep_audit: bool = False,
+    max_files: int = 400,
+    receipt_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Execute a whole-repo or path-scoped security audit without requiring an MR/PR URL:
+    - Discovers tracked files filtered by `--paths` and/or `--critical-paths`
+    - Runs static security, ORM/async, rule-pack, and transitive-import scans
+    - Selects matching adversarial probes and groups files into `suggested_slices`
+    - Optionally runs matching `targeted_gates` and `run_dependency_audit` with `.nvmrc` Node resolution
+    """
+    t0 = time.time()
+    repo_dir = Path(repo_dir).expanduser().resolve()
+    review_cfg = resolve_review_settings(repo_dir)
+    detected_stacks = detect_repo_stack(repo_dir)
+
+    sha_res = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir, timeout=10)
+    head_sha = sha_res.stdout.strip() if sha_res.returncode == 0 else "HEAD"
+    br_res = run_cmd(["git", "branch", "--show-current"], cwd=repo_dir, timeout=10)
+    branch = br_res.stdout.strip() if br_res.returncode == 0 else ""
+
+    ls_res = run_cmd(["git", "ls-files"], cwd=repo_dir, timeout=20)
+    if ls_res.returncode == 0:
+        all_files = [ln.strip().replace("\\", "/") for ln in ls_res.stdout.splitlines() if ln.strip()]
+    else:
+        all_files = [
+            p.relative_to(repo_dir).as_posix()
+            for p in repo_dir.rglob("*")
+            if p.is_file() and ".git" not in p.parts and "node_modules" not in p.parts
+        ]
+
+    candidates: List[str] = []
+    for rel in all_files:
+        low = rel.lower()
+        if is_generated_path(rel) or low.endswith(_AUDIT_TEXT_SKIP_EXTS):
+            continue
+        candidates.append(rel)
+
+    if paths:
+        norm_filters = [p.strip().replace("\\", "/").rstrip("/") for p in paths if p and p.strip()]
+        filtered: List[str] = []
+        for rel in candidates:
+            if any(
+                rel == f or rel.startswith(f + "/") or _path_matches(rel, [f])
+                for f in norm_filters
+            ):
+                filtered.append(rel)
+        candidates = filtered
+
+    if critical_only:
+        crit_globs = [str(g).strip() for g in (review_cfg.get("critical_path_patterns") or []) if str(g).strip()]  # type: ignore[union-attr]
+        if crit_globs:
+            candidates = [rel for rel in candidates if _path_matches(rel, crit_globs)]
+
+    total_matched = len(candidates)
+    truncated = total_matched > max_files
+    scoped_paths = candidates[:max_files]
+
+    file_lines_all: Dict[str, List[Tuple[int, str]]] = {}
+    file_lines_non_test: Dict[str, List[Tuple[int, str]]] = {}
+    blob_parts: List[str] = []
+    for rel in scoped_paths:
+        fp = repo_dir / rel
+        if not fp.is_file():
+            continue
+        try:
+            if fp.stat().st_size > 262_144:
+                continue
+            txt = fp.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        numbered = list(enumerate(txt.splitlines(), 1))
+        file_lines_all[rel] = numbered
+        if not _is_test_file(rel):
+            file_lines_non_test[rel] = numbered
+            blob_parts.append(txt[:4000])
+
+    base_scan = scan_added_lines(file_lines_non_test)
+    extra: List[Dict[str, Any]] = []
+    try:
+        extra.extend(scan_extra_rules(file_lines_non_test, settings=review_cfg, detected_stacks=detected_stacks))
+    except Exception:
+        pass
+    extra.extend(scan_orm_and_async_risks(file_lines_non_test))
+    extra.extend(scan_transitive_import_rules(repo_dir, scoped_paths, settings=review_cfg))
+    static_scan = _merge_extra(base_scan, extra)
+
+    combined_blob = "\n".join(blob_parts)
+    adversarial_probes = select_adversarial_probes(scoped_paths, combined_blob)
+    suggested_slices = _suggest_audit_slices(scoped_paths)
+
+    node_bin_dir = resolve_node_bin_dir(repo_dir)
+    gate_env = build_sanitized_gate_env(
+        gate_env_overrides=review_cfg.get("gate_env_overrides"),  # type: ignore[arg-type]
+        node_bin_dir=node_bin_dir,
+    )
+    if run_gates:
+        safe_test_vars = _load_safe_env_dict(repo_dir, list(review_cfg.get("test_env_files") or []))  # type: ignore[arg-type]
+        for tk, tv in safe_test_vars.items():
+            gate_env.setdefault(tk, tv)
+
+    quality_results: List[Dict[str, Any]] = []
+    if run_gates:
+        targeted_specs = _select_targeted_gates(review_cfg, scoped_paths, repo_dir)
+        if targeted_specs:
+            max_workers = min(4, len(targeted_specs))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [
+                    pool.submit(_exec_single_gate, lbl, cmd, repo_dir, gate_env, scoped_paths, g_cwd, g_env)
+                    for lbl, cmd, g_cwd, g_env in targeted_specs
+                ]
+                quality_results = [f.result() for f in futures]
+
+    dep_result: Dict[str, Any] = (
+        run_dependency_audit(repo_dir, env=gate_env)
+        if dep_audit
+        else {"status": "SKIPPED", "tool": None, "counts": {"critical": 0, "high": 0, "moderate": 0, "low": 0, "total": 0}, "top_advisories": [], "reason": "Pass --dep-audit to run lockfile CVE scan."}
+    )
+
+    all_gates_pass = all(r["passed"] for r in quality_results)
+    dep_crit = int((dep_result.get("counts") or {}).get("critical") or 0)
+    overall_pass = bool(static_scan.get("passed", True) and all_gates_pass and dep_crit == 0)
+
+    receipt: Dict[str, Any] = {
+        "overall_pass": overall_pass,
+        "repo_dir": str(repo_dir),
+        "branch": branch,
+        "head_sha": head_sha,
+        "short_sha": head_sha[:7],
+        "duration_sec": round(time.time() - t0, 2),
+        "node_bin_dir": str(node_bin_dir) if node_bin_dir else None,
+        "detected_stacks": detected_stacks,
+        "scoped_files_count": len(scoped_paths),
+        "total_matched": total_matched,
+        "truncated": truncated,
+        "suggested_slices": suggested_slices,
+        "static_scan": static_scan,
+        "adversarial_probes": adversarial_probes,
+        "quality_gates": quality_results,
+        "dependency_audit": dep_result,
+    }
     if receipt_path:
         receipt_path.parent.mkdir(parents=True, exist_ok=True)
         receipt_path.write_text(json.dumps(mask_obj(receipt), indent=2, ensure_ascii=False), encoding="utf-8")

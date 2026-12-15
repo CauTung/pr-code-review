@@ -76,6 +76,7 @@ from worktree_verify import (
     fetch_mr_refs,
     is_generated_path,
     run_cmd,
+    run_repo_audit,
     run_worktree_verification,
 )
 
@@ -667,6 +668,75 @@ def cmd_verify(args: argparse.Namespace) -> int:
     else:
         _print_verify_summary(receipt, compact_files=True)
 
+    return 0 if receipt["overall_pass"] else 1
+
+
+def _print_audit_summary(r: Dict[str, Any]) -> None:
+    verdict = "PASS" if r["overall_pass"] else "FINDINGS"
+    print(f"=== REPO SECURITY AUDIT: {verdict} ({r['duration_sec']}s) ===")
+    print(f"Repo / Ref    : {r['repo_dir']} | {r.get('branch') or 'detached'} @ {r['short_sha']}")
+    print(f"Stacks / Node : {', '.join(r.get('detected_stacks') or []) or 'Generic'} | node_bin={r.get('node_bin_dir') or 'system'}")
+    trunc = f" (truncated from {r['total_matched']})" if r.get("truncated") else ""
+    print(f"Scoped Files  : {r['scoped_files_count']}{trunc}")
+    slices = r.get("suggested_slices") or {}
+    if slices:
+        slice_str = ", ".join(f"{k}={len(v)}" for k, v in slices.items())
+        print(f"Audit Slices  : {slice_str}")
+
+    st = r.get("static_scan") or {}
+    print(f"Static Scan   : critical={st.get('critical_count', 0)}, warn={st.get('warn_count', 0)}")
+    for f in (st.get("findings") or [])[:15]:
+        print(f"  - [{f.get('severity')}] {f.get('rule')} @ {f.get('file')}:{f.get('line')} — {f.get('message')}")
+
+    probes = r.get("adversarial_probes") or []
+    if probes:
+        print(f"Probes ({len(probes)}): " + ", ".join(str(p.get("id")) for p in probes))
+
+    gates = r.get("quality_gates") or []
+    if gates:
+        print("Targeted Gates:")
+        for g in gates:
+            print(f"  - [{'PASS' if g['passed'] else 'FAIL'}] {g['name']} ({g['duration_sec']}s)")
+
+    dep = r.get("dependency_audit") or {}
+    cnt = dep.get("counts") or {}
+    print(
+        f"Dep Audit     : {dep.get('status')} ({dep.get('tool') or 'none'}) "
+        f"| critical={cnt.get('critical', 0)}, high={cnt.get('high', 0)}, moderate={cnt.get('moderate', 0)}, low={cnt.get('low', 0)}"
+    )
+    if dep.get("reason"):
+        print(f"  Note: {dep['reason']}")
+    for adv in (dep.get("top_advisories") or [])[:8]:
+        print(f"  - [{str(adv.get('severity', '')).upper()}] {adv.get('module')} ({adv.get('vulnerable_versions')} -> {adv.get('patched_versions')}): {adv.get('title')}")
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    if not repo_dir.is_dir():
+        print(f"[ERROR] Repository directory not found: {repo_dir}", file=sys.stderr)
+        return 1
+
+    receipt_path: Optional[Path] = None
+    if args.task:
+        t_dir = find_task_dir(args.task, repo_dir=repo_dir)
+        if t_dir:
+            chk = run_cmd(["git", "rev-parse", "--short", "HEAD"], cwd=repo_dir, timeout=10)
+            sha_tag = chk.stdout.strip() if chk.returncode == 0 else "head"
+            receipt_path = t_dir / "evidence" / ".probes" / f"audit_{sha_tag}.json"
+
+    receipt = run_repo_audit(
+        repo_dir=repo_dir,
+        paths=args.paths or None,
+        critical_only=bool(args.critical_paths),
+        run_gates=bool(args.run_gates),
+        dep_audit=bool(args.dep_audit),
+        max_files=int(args.max_files),
+        receipt_path=receipt_path,
+    )
+    if args.json:
+        print(json.dumps(mask_obj(receipt), indent=2, ensure_ascii=False))
+    else:
+        _print_audit_summary(receipt)
     return 0 if receipt["overall_pass"] else 1
 
 
@@ -1337,6 +1407,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_vf.add_argument("--task", help="ClickUp Task ID to store verification JSON receipt under evidence/.probes/")
     p_vf.add_argument("--json", action="store_true", help="Output pure JSON")
     p_vf.set_defaults(func=cmd_verify)
+
+    # 5b. audit (whole-repo or path-scoped security audit without requiring an MR URL)
+    p_au = sub.add_parser("audit", help="Run whole-repo or path-scoped security audit without requiring an MR/PR URL")
+    p_au.add_argument("--repo", help="Local repository path (default: cwd)")
+    p_au.add_argument("--paths", nargs="+", help="Restrict audit to specific path prefixes or globs")
+    p_au.add_argument("--critical-paths", action="store_true", help="Filter files using critical_path_patterns")
+    p_au.add_argument("--run-gates", action="store_true", help="Execute matching targeted_gates from review policy")
+    p_au.add_argument("--dep-audit", action="store_true", help="Run lockfile dependency vulnerability audit (pnpm/npm/yarn/composer)")
+    p_au.add_argument("--max-files", type=int, default=400, help="Maximum scoped files to scan statically (default: 400)")
+    p_au.add_argument("--task", help="ClickUp Task ID to store audit receipt under evidence/.probes/")
+    p_au.add_argument("--json", action="store_true", help="Output pure JSON")
+    p_au.set_defaults(func=cmd_audit)
 
     # 6. gitlab-login & gitlab-sync-chrome
     p_gl_login = sub.add_parser("gitlab-login", help="Open Chrome window to sign in to GitLab once")

@@ -1,5 +1,19 @@
 # Changelog — `pr-code-review`
 
+## `v2.6.0` — `2026-12-15`
+
+- **Whole-Repo & Path-Scoped Security Audit (`scripts/cr.py`, `scripts/worktree_verify.py`):**
+  - Added `cr.py audit` (`run_repo_audit`) supporting `--repo`, `--paths`, `--critical-paths`, `--run-gates`, `--dep-audit`, `--task`, and `--json` without requiring an MR/PR URL.
+  - Added `_suggest_audit_slices()` to partition large codebases into parallel subagent review slices (`auth_session`, `payments_ledger`, `storage_media`, `injection_sanitizers_workers`, `frontend_boundaries`, `iac_edge_headers`), and auto-resolves `.nvmrc` Node binaries (`resolve_node_bin_dir`) + safe `test_env_files` during targeted gate runs.
+- **Dependency Supply-Chain CVE Gate (`scripts/worktree_verify.py`):**
+  - Added `run_dependency_audit()` parsing `pnpm`, `npm`, `yarn`, and `composer` JSON audit outputs with graceful `NOT_RUN`/`SKIPPED` fallbacks on offline or lockfile-free repos.
+- **Transitive Import Rule Scanning (`scripts/diff_risk_audit.py`):**
+  - Added `scan_transitive_import_rules()` following relative JS/TS and Python imports up to `max_depth=2` for `risk_rule_packs` rules declaring `"transitive_imports": true`, catching non-auth worker/cron leaks across helper modules.
+- **Expanded Built-in Rule Packs, Portable Probes & Runtime Proof Guidance (`resources/rule_packs/*.json`, `resources/data/adversarial_probes.json`, `references/review_checklist.md`, `SKILL.md`):**
+  - Added `UNTRUSTED_HOST_HEADER_FETCH`, `TELEMETRY_SEND_DEFAULT_PII`, and `IAM_ROLE_ESCALATION_SURFACE` rules.
+  - Generalized `adversarial_probes.json` hints for portability, added password-reset session revocation, upload post-confirm overwrite TOCTOU, untrusted `Host` header SSRF, and CSS comment escape probes, and introduced `supply_chain_and_telemetry`.
+  - Documented Gate 6, §2c Multi-Slice Fan-Out workflow, and the mandatory Parser/Sanitizer/Framework Runtime Proof Rule in [`references/review_checklist.md`](references/review_checklist.md).
+
 ## `v2.5.1` — `2026-12-15`
 
 - **Duplicate-Helper Reuse Radar ([scripts/context_radar.py](scripts/context_radar.py), [scripts/cr.py](scripts/cr.py)):**

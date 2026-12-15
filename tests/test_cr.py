@@ -54,6 +54,7 @@ from diff_risk_audit import (
     scan_prompt_injection_text,
     scan_removed_controls,
     scan_test_integrity,
+    scan_transitive_import_rules,
 )
 from env_paths import resolve_forbidden_identity_terms, resolve_process_task_root, resolve_review_settings, resolve_workspaces_roots
 from findings import (
@@ -88,6 +89,8 @@ from worktree_verify import (
     extract_token_budgeted_diff,
     is_generated_path,
     resolve_node_bin_dir,
+    run_dependency_audit,
+    run_repo_audit,
     run_worktree_verification,
     scan_hygiene_and_secrets,
 )
@@ -2234,6 +2237,148 @@ class TestV251DeterministicUpgrades(unittest.TestCase):
                 ("app/settings.py", 22, "CORS_WILDCARD_ORIGIN", "CRITICAL"),
             ],
         )
+
+
+class TestV26RepoAuditAndSecurityUpgrades(unittest.TestCase):
+    def test_transitive_import_scanner_catches_indirect_auth_root_import(self):
+        tmp_repo = Path(tempfile.mkdtemp(prefix="cr-v26-trans-"))
+        try:
+            (tmp_repo / "apps" / "api" / "src" / "jobs").mkdir(parents=True)
+            (tmp_repo / "apps" / "api" / "src" / "modules").mkdir(parents=True)
+            (tmp_repo / "apps" / "api" / "src" / "jobs" / "cron.ts").write_text(
+                "import { runJob } from '../modules/service';\nexport const handler = () => runJob();\n",
+                encoding="utf-8",
+            )
+            (tmp_repo / "apps" / "api" / "src" / "modules" / "service.ts").write_text(
+                "import { publish } from '@org/auth';\nexport const runJob = () => publish();\n",
+                encoding="utf-8",
+            )
+            settings = {
+                "risk_rule_packs": [
+                    {
+                        "id": "CRON_NO_ROOT_AUTH",
+                        "path_glob": ["apps/api/src/jobs/**"],
+                        "transitive_imports": True,
+                        "pattern": r"from\s+['\"]@org/auth['\"]",
+                        "message": "Cron must not pull root auth module.",
+                        "severity": "CRITICAL",
+                    }
+                ]
+            }
+            hits = scan_transitive_import_rules(
+                tmp_repo,
+                ["apps/api/src/jobs/cron.ts"],
+                settings=settings,
+                max_depth=2,
+            )
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["rule"], "CRON_NO_ROOT_AUTH")
+            self.assertEqual(hits[0]["severity"], "CRITICAL")
+            self.assertEqual(hits[0]["file"], "apps/api/src/modules/service.ts")
+            self.assertIn("apps/api/src/jobs/cron.ts -> apps/api/src/modules/service.ts", hits[0]["message"])
+        finally:
+            shutil.rmtree(tmp_repo, ignore_errors=True)
+
+    def test_run_dependency_audit_parses_pnpm_and_handles_offline_error(self):
+        tmp_repo = Path(tempfile.mkdtemp(prefix="cr-v26-dep-"))
+        try:
+            # 1. No lockfile -> SKIPPED
+            skipped = run_dependency_audit(tmp_repo)
+            self.assertEqual(skipped["status"], "SKIPPED")
+
+            # 2. pnpm lockfile -> parses JSON advisories
+            (tmp_repo / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+            sample_json = json.dumps({
+                "metadata": {"vulnerabilities": {"critical": 1, "high": 2, "moderate": 0, "low": 0}},
+                "advisories": {
+                    "1": {
+                        "severity": "critical",
+                        "module_name": "@sentry/nextjs",
+                        "vulnerable_versions": "<10.75.2",
+                        "patched_versions": ">=10.75.2",
+                        "title": "Tunnel route middleware bypass",
+                    },
+                    "2": {
+                        "severity": "high",
+                        "module_name": "undici",
+                        "vulnerable_versions": "<7.30.1",
+                        "patched_versions": ">=7.30.1",
+                        "title": "Redirect cache poisoning",
+                    },
+                },
+            })
+            fake_ok = subprocess.CompletedProcess(args=["pnpm"], returncode=1, stdout=sample_json, stderr="")
+            with patch("worktree_verify.shutil.which", return_value="/usr/bin/pnpm"), patch(
+                "worktree_verify.subprocess.run", return_value=fake_ok
+            ):
+                ran = run_dependency_audit(tmp_repo, env={"PATH": "/usr/bin"})
+            self.assertEqual(ran["status"], "RAN")
+            self.assertEqual(ran["tool"], "pnpm")
+            self.assertEqual(ran["counts"], {"critical": 1, "high": 2, "moderate": 0, "low": 0, "total": 3})
+            self.assertEqual(ran["top_advisories"][0]["module"], "@sentry/nextjs")
+
+            # 3. Network failure / non-JSON -> NOT_RUN
+            fake_err = subprocess.CompletedProcess(args=["pnpm"], returncode=1, stdout="", stderr="ERR_PNPM_FETCH_ERROR")
+            with patch("worktree_verify.shutil.which", return_value="/usr/bin/pnpm"), patch(
+                "worktree_verify.subprocess.run", return_value=fake_err
+            ):
+                offline = run_dependency_audit(tmp_repo, env={"PATH": "/usr/bin"})
+            self.assertEqual(offline["status"], "NOT_RUN")
+            self.assertIn("ERR_PNPM_FETCH_ERROR", offline["reason"])
+        finally:
+            shutil.rmtree(tmp_repo, ignore_errors=True)
+
+    def test_repo_audit_cli_and_new_rules_and_probes(self):
+        tmp_repo = Path(tempfile.mkdtemp(prefix="cr-v26-audit-"))
+        try:
+            subprocess.run(["git", "init", "-b", "main"], cwd=tmp_repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "qa.test@example.com"], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "config", "user.name", "QA Tester"], cwd=tmp_repo, check=True)
+
+            (tmp_repo / "package.json").write_text('{"name":"demo","dependencies":{"next":"16.3.8","fastify":"5.0.0"}}\n', encoding="utf-8")
+            (tmp_repo / "apps" / "api" / "src" / "modules" / "auth").mkdir(parents=True)
+            (tmp_repo / "apps" / "api" / "src" / "modules" / "auth" / "routes.ts").write_text(
+                "export const origin = fetch(`${req.headers.host}/config`);\n",
+                encoding="utf-8",
+            )
+            (tmp_repo / "apps" / "web" / "src").mkdir(parents=True)
+            (tmp_repo / "apps" / "web" / "src" / "instrumentation.ts").write_text(
+                "Sentry.init({ sendDefaultPii: true });\n",
+                encoding="utf-8",
+            )
+            (tmp_repo / "ops" / "iam").mkdir(parents=True)
+            (tmp_repo / "ops" / "iam" / "ci-policy.json").write_text(
+                '{"Action": ["iam:AttachRolePolicy", "iam:PassRole"], "Resource": "*"}\n',
+                encoding="utf-8",
+            )
+            (tmp_repo / "src").mkdir(parents=True)
+            (tmp_repo / "src" / "copy.ts").write_text("export const title = 'Hello';\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=tmp_repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_repo, check=True, capture_output=True)
+
+            receipt = run_repo_audit(tmp_repo, critical_only=True, run_gates=False, dep_audit=False)
+            self.assertIn("auth_session", receipt["suggested_slices"])
+            self.assertIn("iac_edge_headers", receipt["suggested_slices"])
+            rules = {f["rule"] for f in receipt["static_scan"]["findings"]}
+            self.assertIn("UNTRUSTED_HOST_HEADER_FETCH", rules)
+            self.assertIn("IAM_ROLE_ESCALATION_SURFACE", rules)
+
+            full_receipt = run_repo_audit(tmp_repo, critical_only=False, run_gates=False, dep_audit=False)
+            full_rules = {f["rule"] for f in full_receipt["static_scan"]["findings"]}
+            self.assertIn("TELEMETRY_SEND_DEFAULT_PII", full_rules)
+            probe_ids = {p["id"] for p in full_receipt["adversarial_probes"]}
+            self.assertIn("supply_chain_and_telemetry", probe_ids)
+
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "cr.py"), "audit", "--repo", str(tmp_repo), "--critical-paths", "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            parsed = json.loads(proc.stdout)
+            self.assertEqual(parsed["short_sha"], receipt["short_sha"])
+        finally:
+            shutil.rmtree(tmp_repo, ignore_errors=True)
 
 
 if __name__ == "__main__":

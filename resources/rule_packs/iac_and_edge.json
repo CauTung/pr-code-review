@@ -17,6 +17,13 @@
       "pattern": "(?:actions?\\s*[:=]\\s*\\[\\s*['\"]\\*['\"]\\s*\\]|resources?\\s*[:=]\\s*\\[\\s*['\"]\\*['\"]\\s*\\]|\"Action\"\\s*:\\s*\"\\*\"|\"Resource\"\\s*:\\s*\"\\*\")",
       "message": "Wildcard IAM `Action` or `Resource` (`*`); scope permissions to least-privilege ARNs and actions.",
       "severity": "WARN"
+    },
+    {
+      "id": "IAM_ROLE_ESCALATION_SURFACE",
+      "path_glob": ["*iam*", "*policy*.json", "*sst.config*", "*.tf"],
+      "pattern": "iam:(?:AttachRolePolicy|PutRolePolicy|PassRole)",
+      "message": "IAM role mutation or `PassRole` permission present; verify an `iam:PermissionsBoundary` condition and least-privilege `Resource` ARN scoping.",
+      "severity": "WARN"
     }
   ]
 }

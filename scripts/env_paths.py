@@ -253,6 +253,8 @@ DEFAULT_CRITICAL_PATH_PATTERNS: List[str] = [
     "*.sql",
     "**/sst.config.*",
     "**/infra/**",
+    "**/ops/iam/**",
+    "**/*iam*policy*.json",
     "**/wrangler.*",
     "**/cloudflare/**",
     "**/next.config.*",

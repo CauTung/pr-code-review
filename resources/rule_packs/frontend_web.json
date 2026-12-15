@@ -24,6 +24,13 @@
       "pattern": "new Date\\(\\s*[a-zA-Z0-9_.]*(?:effectiveFrom|effectiveTo|startDate|endDate|dateInput)\\s*\\)\\.toISOString\\(\\)",
       "message": "Date input parsed via browser local timezone before `.toISOString()`; use the app's canonical business timezone.",
       "severity": "WARN"
+    },
+    {
+      "id": "TELEMETRY_SEND_DEFAULT_PII",
+      "path_glob": ["*.ts", "*.tsx", "*.js", "*.jsx"],
+      "pattern": "sendDefaultPii\\s*:\\s*true",
+      "message": "Telemetry/APM SDK configured with `sendDefaultPii: true`; disable or scrub `Cookie`/`Authorization` headers in `beforeSend`.",
+      "severity": "WARN"
     }
   ]
 }

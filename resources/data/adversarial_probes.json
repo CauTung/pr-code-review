@@ -7,7 +7,7 @@
     "content_hints": ["requireAuth|requireRole|getSession|disableCookieCache|trustedOrigins|additionalFields|crossSubDomainCookies"],
     "probes": [
       "4-actor test: Anonymous (401), Wrong Role (403 before body validation), Other Owner (404 non-enumerating), and Locked/Suspended/Former Owner (403/409)",
-      "Revoked-session check: revoke session / change password then replay old cookie against protected API (`disableCookieCache: true`)",
+      "Revoked-session check: revoke session / change password / complete email password reset (`revokeSessionsOnPasswordReset: true`) then replay old cookie against protected API (`disableCookieCache: true`)",
       "Mass-assignment check: pass `role`, `status`, `userId`, or internal key fields in signup/profile PATCH and verify rejection (`input: false` / `.strict()`)"
     ]
   },
@@ -30,7 +30,8 @@
     "path_hints": ["storage", "upload", "presign", "avatar", "document", "media"],
     "content_hints": ["presign|getSignedUrl|PutObject|GetObject|verifyObjectUploaded|fileFilter|AES-GCM|private-media"],
     "probes": [
-      "Corrupt/polyglot payload: upload bytes with valid magic header only (truncated PDF/PNG/JPEG) and verify confirm endpoint decodes and rejects",
+      "Corrupt/polyglot payload: upload bytes with valid magic header only (truncated PDF/PNG/JPEG/avatar) and verify confirm endpoint decodes and rejects",
+      "Post-confirm overwrite TOCTOU & Content-Length: presign to a `staging/` prefix with signed `contentLength`, decode/verify bytes pinned to `etag`, and seal to an immutable final key before persisting",
       "Key-ownership & path traversal: submit `../` or another user's confirmed S3 key during confirm/profile update and verify `422`/`404`",
       "Capability & cache check: verify private document responses send `Cache-Control: private, no-store` and reject expired or cross-origin capability tokens"
     ]
@@ -43,6 +44,7 @@
     "content_hints": ["rateLimit|x-forwarded-for|x-real-ip|request-password-reset|check-duplicates"],
     "probes": [
       "Header spoofing: rotate `X-Forwarded-For: 1.2.3.x` on consecutive calls and confirm rate limiter still keys on verified source IP (`request.ip`)",
+      "Untrusted Host header: pass spoofed `Host: evil.example` and verify no outbound SSRF or rate-limit cache poisoning occurs",
       "Anti-enumeration: compare status code, body, and timing between existing vs non-existing email/token on password reset, invite, and duplicate-check routes"
     ]
   },
@@ -50,8 +52,8 @@
     "id": "pii_and_error_redaction",
     "priority": 25,
     "surface": "PII exposure, error logging & client-side redaction",
-    "path_hints": ["redact", "admin", "complaint", "customer", "staff-cancel", "error-handler"],
-    "content_hints": ["redact|setErrorHandler|app\\.log\\.error|console\\.error|verificationDocuments|bankAccount|internalNote"],
+    "path_hints": ["redact", "admin", "complaint", "customer", "cancel", "error-handler"],
+    "content_hints": ["redact|setErrorHandler|app\\.log\\.error|console\\.error|identityDocument|verificationDoc|bankAccount|internalNote"],
     "probes": [
       "Trigger malformed input, DB constraint error, or upstream timeout and verify neither HTTP error body nor structured logs emit PII, SQL params, or signed URLs",
       "Restricted-role DTO check: inspect redacted/public list/detail responses for leaked `customerId`, phone, address, internal notes, or replacement staff IDs"
@@ -61,7 +63,7 @@
     "id": "iac_edge_and_headers",
     "priority": 25,
     "surface": "IaC, CORS, IAM least privilege & HTTP security headers",
-    "path_hints": ["sst.config", "infra/", "wrangler.", "cloudflare", "next.config", "app-base", "cors"],
+    "path_hints": ["sst.config", "infra/", "wrangler.", "cloudflare", "next.config", "server", "cors"],
     "content_hints": ["Access-Control|BlockPublicAcls|origin:|Content-Security-Policy|Strict-Transport-Security|X-Frame-Options|rejectUnauthorized"],
     "probes": [
       "Send untrusted `Origin: https://evil.example` preflight and verify `Access-Control-Allow-Origin` does not reflect arbitrary origins with `credentials: true`",
@@ -83,8 +85,8 @@
     "id": "role_redaction_and_authz",
     "priority": 35,
     "surface": "Role-based payload redaction & secondary entrypoints",
-    "path_hints": ["serializ", "authorize", "pricebreakdown"],
-    "content_hints": ["viewer|redact|authorize|priceBreakdown|unitPrice|lineAmount"],
+    "path_hints": ["serializ", "authorize", "pricebreakdown", "feebreakdown"],
+    "content_hints": ["viewer|redact|authorize|priceBreakdown|feeBreakdown|unitPrice|lineAmount"],
     "probes": [
       "Restricted viewer response: confirm `unitPrice`/`lineAmount`/subtotals cannot reverse-engineer hidden platform fees",
       "Secondary entrypoint (quick-add, batch API, lookbook/card) vs primary screen mandatory validation/modal gate",
@@ -95,7 +97,7 @@
     "id": "concurrency_and_transactions",
     "priority": 40,
     "surface": "DB transactions, lock ordering & race guards",
-    "path_hints": ["transaction", "slot-hold", "booking"],
+    "path_hints": ["transaction", "slot-hold", "lock", "booking"],
     "content_hints": ["\\.transaction\\(|ON CONFLICT|FOR UPDATE|effective_from|effectiveFrom|idempoten"],
     "probes": [
       "Two concurrent transactions updating a shared daily counter row (`ON CONFLICT`) + entity lock in opposite orders (`40P01` deadlock)",
@@ -135,8 +137,19 @@
     "content_hints": ["postcss|scopeSelector|scopeContainer|sanitize.*css|styleTag"],
     "probes": [
       "Nested CSS / at-rule escape: `.a { :root:has(&) header { display: none !important } }` or `.a { @media all { body > header { display: none } } }`",
-      "Sibling combinator escape: `body ~ footer`, `body + *`, or `html body .target`",
+      "CSS comment & sibling combinator escape: `body/*(*/~*`, `position:fixed/*x*/`, and `url(\"data:image/svg+xml;utf8,<svg/>\"/*x*/)`",
       "Unfiltered `<template>` content or `data:image/svg+xml` in declaration URLs"
+    ]
+  },
+  {
+    "id": "supply_chain_and_telemetry",
+    "priority": 20,
+    "surface": "Dependency CVEs, telemetry PII & leftover template/diagnostic routes",
+    "path_hints": ["package.json", "pnpm-lock.yaml", "package-lock.json", "next.config", "instrumentation", "sentry", "/api/"],
+    "content_hints": ["@sentry/|tunnelRoute|sendDefaultPii|use cache|@faker-js"],
+    "probes": [
+      "Run `cr.py audit --dep-audit` (`pnpm`/`npm`/`composer audit`) and verify Critical/High CVEs against enabled config features (e.g. Sentry `tunnelRoute`, image optimizer, `use cache`)",
+      "Verify telemetry/APM initialization disables `sendDefaultPii` (strips `Cookie`/`Authorization` in `beforeSend`) and audit `/api/*` or diagnostic routes for missing auth or leftover starter-template handlers"
     ]
   },
   {

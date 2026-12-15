@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft-07/schema#",
   "name": "pr-code-review",
-  "version": "2.5.1",
+  "version": "2.6.0",
   "description": "Portable, stack-agnostic Lead PR/MR code review orchestrator with 1-shot parallel worktree verification, batched headless CDP GitLab automation, explicit uncheck of Delete source branch, optional multi-channel commenting, and ClickUp task-sync governance.",
   "author": "Antigravity Engineering",
   "license": "MIT",
@@ -25,7 +25,7 @@
       "entrypoint": "scripts/cr.py",
       "description": "Unified CLI orchestrator wrapping 1-shot review, token-budgeted diff, 1-shot ship (optional GitLab/ClickUp channels), intake, verify, gitlab-*, and clickup-*.",
       "args": [
-        "<review|diff|ship|intake|verify|gitlab-login|gitlab-sync-chrome|gitlab-inspect|gitlab-comment|verify-merge|gitlab-approve-merge|clickup-status|clickup-draft|clickup-post>",
+        "<review|diff|audit|ship|intake|verify|gitlab-login|gitlab-sync-chrome|gitlab-inspect|gitlab-comment|verify-merge|gitlab-approve-merge|clickup-status|clickup-draft|clickup-post>",
         "[TARGET]",
         "[OPTIONS]"
       ]

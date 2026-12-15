@@ -402,6 +402,7 @@ def detect_repo_stack(repo_dir: Path) -> List[str]:
         or (repo_dir / "wrangler.toml").is_file()
         or (repo_dir / "serverless.yml").is_file()
         or (repo_dir / "infra" / "cloudflare").is_dir()
+        or (repo_dir / "ops" / "iam").is_dir()
         or any(repo_dir.glob("*.tf"))
     )
     if has_iac_or_edge:

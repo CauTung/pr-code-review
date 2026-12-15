@@ -50,9 +50,10 @@ Portable, stack-agnostic Senior Tech Lead Code Review workflow powered by [`scri
 ```bash
 CR="python3 <SKILL_DIR>/scripts/cr.py"  # use python on Windows
 
-# 1. Inspect & Diff
+# 1. Inspect, Diff & Whole-Repo Audit
 $CR review <MR_OR_PR_URL> [URL2 ...] [--repo DIR] [--task ID] [--since-sha PREV_SHA] [--skip-tests] [--static-only] [--allow-untrusted-scripts]
 $CR diff <MR_OR_PR_URL_OR_REF> [--since-sha PREV_SHA] [--max-lines 300] [--files path1 ...] [--no-fetch]
+$CR audit [--repo DIR] [--critical-paths] [--paths p1 ...] [--run-gates] [--dep-audit] [--task ID] [--json]
 
 # 2. GitLab Actions
 $CR gitlab-sync-chrome | $CR gitlab-login [--url https://...]
@@ -75,9 +76,9 @@ $CR ship <MR_URL> --channel <auto|gitlab|clickup|both|none> [--gitlab-file FILE 
    - **Diff & Tier Confirmation**: Use `$CR review <URL> [URL2 ...]` and `$CR diff <URL> --no-fetch` instead of manual git/browser loops (fall back to `gitlab-login` or `browser` only if `AUTH_REQUIRED` persists after `gitlab-sync-chrome`), then re-confirm the risk tier from actual changed code.
    - **Full-Read, Size & Criticality Gates**:
      - For `MEDIUM` / `CRITICAL`, inspect full modified files and `origin/<target>` siblings alongside `$CR diff` (never judge isolated `+/-` hunks alone).
-     - If `>20` non-LOW files: evaluate first whether unrelated changes should be split into smaller MRs before reading everything.
+     - If `>20` non-LOW files or auditing a full site: run `$CR audit --critical-paths --run-gates --dep-audit`, fan out parallel read-only subagents across `suggested_slices` (see [`review_checklist.md`](references/review_checklist.md) §2c), and cross-verify severe findings on Main Agent.
      - If `CRITICAL` or a cohesive large PR: read every modified service, domain, dialog, and test file in full, and audit test setup for mocked or backdated assertions.
-   - **Evidence & Probes**: For DB/migration/API changes, run targeted tests against the **local test DB only** (`DATABASE_URL_TEST`) and check `origin/<target>` for pre-existing failures. Cite the verification method (test name, probe input, or full file read) for every "OK/verified" claim, execute `Adversarial Probes` and the **CRITICAL Security Walkthrough** in [`review_checklist.md`](references/review_checklist.md) (record concrete inputs/outcomes in `Security Probes:`), and audit removed controls, tests, and dependencies.
+   - **Evidence & Probes**: For DB/migration/API changes, run targeted tests against the **local test DB only** (`DATABASE_URL_TEST`) and check `origin/<target>` for pre-existing failures. Cite the verification method (test name, runtime parser/sanitizer probe, or full file read) for every "OK/verified" claim, execute `Adversarial Probes` and the **CRITICAL Security Walkthrough** in [`review_checklist.md`](references/review_checklist.md) (record concrete inputs/outcomes in `Security Probes:`), and audit removed controls, tests, and dependencies.
 
 2. **Findings, Trade-Offs & Channel Drafts**:
    - **`LOW` Fast-Track**: When confirmed `LOW` after diff inspection and quality gates pass, skip `mr<IID>_r<N>.findings.md` and 3-bucket `Verification` overhead — draft a concise GitLab comment and/or ClickUp draft directly (retaining the `Runtime:` line if `UI Affecting: YES`), validate via plain `--dry-run` (no `--findings`), and pause at Hard-Gate #1.

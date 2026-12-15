@@ -858,6 +858,149 @@ def scan_orm_and_async_risks(added_lines: Dict[str, List[Tuple[int, str]]]) -> L
     return findings
 
 
+_RELATIVE_JS_IMPORT_RE = re.compile(
+    r"""(?:from\s+['"](\.[^'"]+)['"]|\brequire\s*\(\s*['"](\.[^'"]+)['"]\s*\)|\bimport\s*\(\s*['"](\.[^'"]+)['"]\s*\))"""
+)
+_RELATIVE_PY_IMPORT_RE = re.compile(r"^\s*from\s+(\.[A-Za-z0-9_.]*)\s+import\b", re.MULTILINE)
+
+
+def _resolve_relative_imports(repo_dir: Path, source_rel: str, content: str) -> List[str]:
+    """Resolve local relative JS/TS and Python imports from `source_rel` within `repo_dir`."""
+    src_file = (repo_dir / source_rel).resolve()
+    try:
+        repo_root = repo_dir.resolve()
+        src_file.relative_to(repo_root)
+    except Exception:
+        return []
+    base_dir = src_file.parent
+    out: List[str] = []
+    seen: set[str] = set()
+
+    def _try_add(cand: Path) -> bool:
+        try:
+            rc = cand.resolve()
+            rel = rc.relative_to(repo_root).as_posix()
+        except Exception:
+            return False
+        if "node_modules" in rc.parts or not rc.is_file():
+            return False
+        if rel not in seen:
+            seen.add(rel)
+            out.append(rel)
+        return True
+
+    for m in _RELATIVE_JS_IMPORT_RE.finditer(content):
+        spec = m.group(1) or m.group(2) or m.group(3) or ""
+        if not spec:
+            continue
+        target = base_dir / spec
+        if target.suffix:
+            _try_add(target)
+            continue
+        for ext in (".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".py"):
+            if _try_add(Path(f"{target}{ext}")):
+                break
+        else:
+            for idx in ("index.ts", "index.tsx", "index.js", "index.mjs", "__init__.py"):
+                if _try_add(target / idx):
+                    break
+
+    if source_rel.lower().endswith(".py"):
+        for m in _RELATIVE_PY_IMPORT_RE.finditer(content):
+            spec = m.group(1)
+            dots = len(spec) - len(spec.lstrip("."))
+            mod = spec.lstrip(".")
+            cur_dir = base_dir
+            for _ in range(max(0, dots - 1)):
+                cur_dir = cur_dir.parent
+            mod_path = cur_dir.joinpath(*mod.split(".")) if mod else cur_dir
+            if not _try_add(Path(f"{mod_path}.py")):
+                _try_add(mod_path / "__init__.py")
+
+    return out
+
+
+def scan_transitive_import_rules(
+    repo_dir: Path,
+    entry_paths: List[str],
+    settings: Optional[Dict[str, Any]] = None,
+    max_depth: int = 2,
+) -> List[Dict[str, Any]]:
+    """
+    Follow relative imports up to `max_depth` hops from matching entry files for
+    `risk_rule_packs` entries that declare `"transitive_imports": true`.
+    """
+    cfg = settings if settings is not None else resolve_review_settings(repo_dir)
+    trans_packs: List[Tuple[str, str, re.Pattern, str, List[str]]] = []
+    for pack in cfg.get("risk_rule_packs") or []:
+        if not isinstance(pack, dict) or not pack.get("transitive_imports") or not pack.get("pattern"):
+            continue
+        try:
+            pat = re.compile(str(pack["pattern"]))
+        except re.error:
+            continue
+        globs = pack.get("path_glob") or []
+        if isinstance(globs, str):
+            globs = [globs]
+        sev = str(pack.get("severity") or "WARN").upper()
+        trans_packs.append((
+            str(pack.get("id") or "RULE_PACK"),
+            sev if sev in ("WARN", "CRITICAL") else "WARN",
+            pat,
+            str(pack.get("message") or "Transitive rule pack match."),
+            [str(g).strip() for g in globs if str(g).strip()],
+        ))
+    if not trans_packs:
+        return []
+
+    findings: List[Dict[str, Any]] = []
+    seen_hits: set[Tuple[str, str, int]] = set()
+
+    for rule_id, sev, pat, msg, globs in trans_packs:
+        matched_entries = [ep for ep in entry_paths if not globs or _path_matches(ep, globs)]
+        for entry in matched_entries:
+            entry_norm = entry.replace("\\", "/")
+            visited: set[str] = {entry_norm}
+            queue: List[Tuple[str, int]] = [(entry_norm, 0)]
+            while queue:
+                cur_rel, depth = queue.pop(0)
+                cur_abs = repo_dir / cur_rel
+                if not cur_abs.is_file():
+                    continue
+                try:
+                    if cur_abs.stat().st_size > 262_144:
+                        continue
+                    text = cur_abs.read_text(encoding="utf-8", errors="ignore")
+                except Exception:
+                    continue
+
+                if depth > 0:
+                    for ln, raw in enumerate(text.splitlines(), 1):
+                        stripped = raw.strip()
+                        if not stripped or any(tok in raw for tok in SUPPRESS_TOKENS):
+                            continue
+                        if pat.search(raw):
+                            hk = (rule_id, cur_rel, ln)
+                            if hk not in seen_hits:
+                                seen_hits.add(hk)
+                                findings.append({
+                                    "rule": rule_id,
+                                    "severity": sev,
+                                    "file": cur_rel,
+                                    "line": ln,
+                                    "snippet": stripped[:120],
+                                    "message": f"Transitive import from {entry_norm} -> {cur_rel}: {msg}",
+                                })
+
+                if depth < max_depth:
+                    for nxt in _resolve_relative_imports(repo_dir, cur_rel, text):
+                        if nxt not in visited:
+                            visited.add(nxt)
+                            queue.append((nxt, depth + 1))
+
+    return findings
+
+
 def scan_diff_risks(
     repo_dir: Path,
     base_ref: str,
@@ -870,11 +1013,13 @@ def scan_diff_risks(
     Prefers `process-task/scripts/security/audit_diff_quality.py` (SSOT) when available,
     falling back to the standalone scanner on machines without `process-task`.
     """
+    cfg = settings if settings is not None else resolve_review_settings(repo_dir)
     file_lines, removed_lines = extract_diff_hunks(repo_dir, base_ref, head_sha)
     try:
-        extra = scan_extra_rules(file_lines, settings=settings, detected_stacks=detected_stacks)
+        extra = scan_extra_rules(file_lines, settings=cfg, detected_stacks=detected_stacks)
     except Exception:
         extra = []
+    extra.extend(scan_transitive_import_rules(repo_dir, list(file_lines.keys()), settings=cfg))
     extra.extend(scan_removed_controls(removed_lines, file_lines))
     extra.extend(scan_test_integrity(file_lines, removed_lines))
     extra.extend(scan_dependency_manifests(file_lines))

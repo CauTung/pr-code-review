@@ -38,6 +38,20 @@
       "pattern": "(?:createHash\\(\\s*['\"](?:md5|sha1)['\"]\\s*\\)|\\bMath\\.random\\(\\s*\\))",
       "message": "Weak hash (`md5`/`sha1`) or non-cryptographic `Math.random()` in security-sensitive module; use `crypto.randomBytes`/`randomInt`/`sha256+`.",
       "severity": "WARN"
+    },
+    {
+      "id": "UNTRUSTED_HOST_HEADER_FETCH",
+      "path_glob": ["*.ts", "*.js", "*.py", "*.php", "*.go"],
+      "pattern": "(?:fetch|axios|http\\.|https\\.|requests\\.|origin\\s*=|url\\s*=|\\$\\{).*(?:headers\\s*(?:\\[\\s*['\"]host['\"]\\s*\\]|\\.host\\b)|Host['\"]\\s*\\])",
+      "message": "Outbound request URL, origin, or cache key derived from untrusted `Host` header; resolve from a configured server origin allowlist to prevent SSRF/cache poisoning.",
+      "severity": "WARN"
+    },
+    {
+      "id": "TELEMETRY_SEND_DEFAULT_PII",
+      "path_glob": ["*.ts", "*.tsx", "*.js", "*.jsx", "*.py"],
+      "pattern": "(?:sendDefaultPii\\s*:\\s*true|send_default_pii\\s*=\\s*True)",
+      "message": "Telemetry/APM SDK configured with `sendDefaultPii: true`; disable or strip `Cookie`/`Authorization` headers in `beforeSend`.",
+      "severity": "WARN"
     }
   ]
 }
