@@ -1,5 +1,15 @@
 # Changelog — `pr-code-review`
 
+## `v2.6.1` — `2026-12-16`
+
+- **Async Performance, Event-Loop & Production Safety Scanner ([scripts/diff_risk_audit.py](scripts/diff_risk_audit.py), [scripts/worktree_verify.py](scripts/worktree_verify.py)):**
+  - Added `scan_async_and_perf_risks()` (wired into both `scan_diff_risks()` and `run_repo_audit()`) detecting `SEQUENTIAL_AWAIT_WATERFALL`, `ASYNC_FOREACH_UNHANDLED`, `UNBOUNDED_PROMISE_ALL`, `EVENT_LOOP_BLOCKING_SYNC` (sync crypto/compression/FS outside handler paths), `EXTERNAL_IO_IN_DB_TX`, `REDOS_NESTED_QUANTIFIER`, `PYTHON_MUTABLE_DEFAULT_ARG`, `USE_EFFECT_FETCH_NO_ABORT`, and `UNBOUNDED_IN_MEMORY_CACHE`.
+- **Expanded Built-in Rule Packs & Adversarial Probes (`resources/rule_packs/*.json`, [resources/data/adversarial_probes.json](resources/data/adversarial_probes.json)):**
+  - Added `PG_INDEX_WITHOUT_CONCURRENTLY` ([`database_migrations.json`](resources/rule_packs/database_migrations.json)), `AXIOS_OR_HTTPX_MISSING_TIMEOUT` and `ORM_UNBOUNDED_FIND_MANY` ([`backend_api.json`](resources/rule_packs/backend_api.json)), and `HEAVY_BARREL_IMPORT` ([`frontend_web.json`](resources/rule_packs/frontend_web.json)).
+  - Added `async_concurrency_and_perf` adversarial probe suite (`priority: 45`) and updated [`references/review_checklist.md`](references/review_checklist.md) §0 with async concurrency, DB index/tx lock, and zero-log external profiling guidance (`perf_hooks`/`monitorEventLoopDelay`, `pyinstrument`/`loop.slow_callback_duration`, `vitest bench`/`pytest-benchmark`).
+- **Tests ([tests/test_cr.py](tests/test_cr.py)):**
+  - Added `TestV261AsyncAndPerfHardening` covering positive detections and non-false-positive controls for all new rules, rule packs, probes, and `run_repo_audit()` integration.
+
 ## `v2.6.0` — `2026-12-15`
 
 - **Whole-Repo & Path-Scoped Security Audit (`scripts/cr.py`, `scripts/worktree_verify.py`):**

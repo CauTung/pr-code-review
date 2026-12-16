@@ -1,6 +1,6 @@
 {
   "name": "backend_api",
-  "description": "Generic Backend API transaction-boundary and outbound HTTP timeout warnings",
+  "description": "Generic Backend API transaction-boundary, outbound HTTP timeout, and unbounded ORM query warnings",
   "stack_match": ["Backend API (Node/TypeScript)", "Laravel / PHP", "Python", "Go"],
   "generated_artifact_patterns": [],
   "rules": [
@@ -16,6 +16,20 @@
       "path_glob": ["*.ts", "*.js"],
       "pattern": "\\bfetch\\s*\\([^)]*\\)(?!.*(?:signal|AbortSignal|timeout))",
       "message": "Outbound `fetch()` without `signal`/`AbortSignal.timeout` can hang workers on slow upstreams.",
+      "severity": "WARN"
+    },
+    {
+      "id": "AXIOS_OR_HTTPX_MISSING_TIMEOUT",
+      "path_glob": ["*.ts", "*.js", "*.py"],
+      "pattern": "(?:\\baxios\\.(?:get|post|put|patch|delete|request)\\s*\\((?![^\\n;]*(?:timeout|signal))|\\bhttpx\\.(?:AsyncClient|Client|get|post|put|patch|delete|request)\\s*\\((?![^\\n;]*timeout))",
+      "message": "Outbound `axios`/`httpx` call missing explicit `timeout`/`signal` can hang workers on slow upstreams.",
+      "severity": "WARN"
+    },
+    {
+      "id": "ORM_UNBOUNDED_FIND_MANY",
+      "path_glob": ["*.ts", "*.js", "*.php"],
+      "pattern": "(?:\\.findMany\\s*\\(\\s*(?:\\{\\s*\\})?\\s*\\)|\\.find\\s*\\(\\s*\\{\\s*\\}\\s*\\)(?!.*\\.(?:limit|take)\\s*\\()|\\b[A-Z][A-Za-z0-9_]*::all\\s*\\(\\s*\\))",
+      "message": "Unbounded ORM query (`findMany()`, `.find({})`, or `Model::all()`) without `take`/`limit`/pagination risks memory spikes on growing tables.",
       "severity": "WARN"
     }
   ]

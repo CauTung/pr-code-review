@@ -106,6 +106,18 @@
     ]
   },
   {
+    "id": "async_concurrency_and_perf",
+    "priority": 45,
+    "surface": "Async concurrency, event-loop latency & bounded fan-out",
+    "path_hints": ["worker", "job", "cron", "queue", "batch", "sync", "import", "export", "stream", "cache"],
+    "content_hints": ["Promise\\.all|asyncio\\.gather|forEach\\s*\\(\\s*async|hashSync|pbkdf2Sync|readFileSync|new Map\\(|CREATE\\s+(?:UNIQUE\\s+)?INDEX"],
+    "probes": [
+      "Concurrent / large-batch load (1,000+ items): verify bounded concurrency (`p-limit`/semaphore/chunks), zero event-loop stalls (`perf_hooks` / `monitorEventLoopDelay` or Python `loop.slow_callback_duration`), and zero `.forEach(async ...)` silent failures",
+      "Slow-upstream / timeout check: inject 5s+ upstream delay and verify no DB transaction/lock is held across outbound HTTP I/O and `timeout`/`AbortSignal` aborts cleanly",
+      "Lifecycle & cache bound check: rapid unmount/re-trigger cancels stale `useEffect` requests via `AbortController`, and module-level caches/queues evict at max-size or TTL"
+    ]
+  },
+  {
     "id": "html_template_xss",
     "priority": 50,
     "surface": "User/staff-editable HTML, SVG & form output",

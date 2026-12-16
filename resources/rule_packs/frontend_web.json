@@ -31,6 +31,13 @@
       "pattern": "sendDefaultPii\\s*:\\s*true",
       "message": "Telemetry/APM SDK configured with `sendDefaultPii: true`; disable or scrub `Cookie`/`Authorization` headers in `beforeSend`.",
       "severity": "WARN"
+    },
+    {
+      "id": "HEAVY_BARREL_IMPORT",
+      "path_glob": ["*.ts", "*.tsx", "*.js", "*.jsx", "*.vue", "*.svelte"],
+      "pattern": "^\\s*import\\s+(?:_\\s+from\\s+['\"]lodash['\"]|\\*\\s+as\\s+[A-Za-z0-9_]+\\s+from\\s+['\"](?:lodash|lucide-react|@mui/icons-material|@heroicons/react)['\"]|\\{[^}]+\\}\\s+from\\s+['\"]lodash['\"])",
+      "message": "Whole-library or barrel import (`lodash` or `import *` icon pack) bloats client bundles and slows SSR/dev cold starts; use subpath or tree-shakable named imports.",
+      "severity": "WARN"
     }
   ]
 }

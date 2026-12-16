@@ -50,6 +50,7 @@ from diff_risk_audit import (
     scan_diff_risks,
     scan_extra_rules,
     scan_orm_and_async_risks,
+    scan_async_and_perf_risks,
     scan_prompt_injection_lines,
     scan_prompt_injection_text,
     scan_removed_controls,
@@ -1338,6 +1339,34 @@ class TestV23ReviewLifecycleAndGuards(unittest.TestCase):
         )
         self.assertEqual([h["line"] for h in liquid_hits if h["rule"] == "LIQUID_UNESCAPED_FORM_BODY"], [10])
 
+        liquid_perf_hits = scan_extra_rules(
+            {
+                "sections/jkt-collection-grid.liquid": [
+                    (20, "  jkt_loading: 'lazy',"),
+                    (21, "  assign card_loading = 'lazy'"),
+                    (22, "  jkt_loading: card_loading,"),
+                ],
+                "sections/jkt-footer.liquid": [
+                    (7, "{{ 'jkt-footer.css' | asset_url | stylesheet_tag }}"),
+                    (8, "<noscript>{{ 'jkt-footer.css' | asset_url | stylesheet_tag }}</noscript>"),
+                ],
+                "snippets/jkt-cart-drawer.liquid": [
+                    (41, "<link rel='stylesheet' href='{{ \"jkt-cart-drawer.css\" | asset_url }}' media='all'>"),
+                    (42, "<link rel='stylesheet' href='{{ \"jkt-cart-drawer.css\" | asset_url }}' media='print' onload=\"this.media='all'\">"),
+                ],
+            },
+            settings={"builtin_rule_packs": "auto"},
+            detected_stacks=["Shopify OS 2.0"],
+        )
+        self.assertEqual(
+            [h["line"] for h in liquid_perf_hits if h["rule"] == "LIQUID_ABOVE_FOLD_LAZY_IMAGE"],
+            [20],
+        )
+        self.assertEqual(
+            [(h["file"], h["line"]) for h in liquid_perf_hits if h["rule"] == "LIQUID_BLOCKING_CSS_IN_DEFERRED_UI"],
+            [("sections/jkt-footer.liquid", 7), ("snippets/jkt-cart-drawer.liquid", 41)],
+        )
+
         next_hits = scan_extra_rules(
             {
                 "apps/web/next-env.d.ts": [(3, 'import "./.next/dev/types/routes.d.ts";')],
@@ -2377,6 +2406,223 @@ class TestV26RepoAuditAndSecurityUpgrades(unittest.TestCase):
             )
             parsed = json.loads(proc.stdout)
             self.assertEqual(parsed["short_sha"], receipt["short_sha"])
+        finally:
+            shutil.rmtree(tmp_repo, ignore_errors=True)
+
+
+class TestV261AsyncAndPerfHardening(unittest.TestCase):
+    def test_sequential_await_waterfall_ts_and_python_with_dependency_and_suppress_controls(self):
+        added = {
+            "src/dashboard.ts": [
+                (1, "export async function loadPage(uid: string) {"),
+                (2, "  const profile = await fetchProfile(uid);"),
+                (3, "  const orders = await fetchOrders(uid);"),
+                (4, "  const notices = await fetchNotices(uid);"),
+                (5, "  return { profile, orders, notices };"),
+                (6, "}"),
+                (10, "export async function loadDependent(uid: string) {"),
+                (11, "  const user = await fetchUser(uid);"),
+                (12, "  const org = await fetchOrg(user.orgId);"),
+                (13, "  const billing = await fetchBilling(org.planId);"),
+                (14, "  return billing;"),
+                (15, "}"),
+                (20, "export async function txSeq(tx: any) {"),
+                (21, "  const a = await tx.users.findFirst();"),
+                (22, "  const b = await tx.orders.findFirst();"),
+                (23, "  const c = await tx.logs.findFirst();"),
+                (24, "  return [a, b, c];"),
+                (25, "}"),
+                (30, "export async function suppressed(uid: string) {"),
+                (31, "  const a = await fetchA(uid); // cr-ignore"),
+                (32, "  const b = await fetchB(uid);"),
+                (33, "  const c = await fetchC(uid);"),
+                (34, "}"),
+            ],
+            "app/service.py": [
+                (1, "async def load_summary(uid):"),
+                (2, "    user = await get_user(uid)"),
+                (3, "    prefs = await get_prefs(uid)"),
+                (4, "    stats = await get_stats(uid)"),
+                (5, "    return user, prefs, stats"),
+            ],
+        }
+        hits = [h for h in scan_async_and_perf_risks(added) if h["rule"] == "SEQUENTIAL_AWAIT_WATERFALL"]
+        self.assertEqual(
+            [(h["file"], h["line"], h["severity"]) for h in hits],
+            [
+                ("app/service.py", 2, "WARN"),
+                ("src/dashboard.ts", 2, "WARN"),
+            ],
+        )
+
+    def test_async_foreach_unbounded_fanout_and_event_loop_blocking_sync(self):
+        added = {
+            "src/services/worker.ts": [
+                (1, "items.forEach(async (item) => { await saveItem(item); });"),
+                (2, "for (const item of items) { await saveItem(item); }"),
+                (3, "await Promise.all(items.map((item) => processItem(item)));"),
+                (4, "await Promise.all(items.map((item) => limit(() => processItem(item))));"),
+                (5, "const hashed = bcrypt.hashSync(pw, 10);"),
+                (6, "const key = crypto.pbkdf2Sync(pw, salt, 100000, 64, 'sha512');"),
+                (7, "const gz = zlib.gzipSync(buf);"),
+                (8, "const raw = fs.readFileSync(cfgPath, 'utf8');"),
+            ],
+            "src/routes/api.ts": [
+                (1, "const data = fs.readFileSync(p, 'utf8');"),
+                (2, "const hashed = bcrypt.hashSync(pw, 10);"),
+            ],
+            "scripts/build.ts": [
+                (1, "const out = fs.readFileSync('a.txt', 'utf8');"),
+                (2, "const gz = zlib.gzipSync(out);"),
+            ],
+            "app/jobs.py": [
+                (1, "async def run_all(ids):"),
+                (2, "    return await asyncio.gather(*[fetch_one(i) for i in ids])"),
+                (3, "async def run_bounded(ids, sem):"),
+                (4, "    return await asyncio.gather(*[with_sem(sem, i) for i in ids])"),
+            ],
+        }
+        hits = scan_async_and_perf_risks(added)
+        summary = [(h["file"], h["line"], h["rule"]) for h in hits]
+        self.assertEqual(
+            summary,
+            [
+                ("app/jobs.py", 2, "UNBOUNDED_PROMISE_ALL"),
+                ("src/routes/api.ts", 2, "EVENT_LOOP_BLOCKING_SYNC"),
+                ("src/services/worker.ts", 1, "ASYNC_FOREACH_UNHANDLED"),
+                ("src/services/worker.ts", 3, "UNBOUNDED_PROMISE_ALL"),
+                ("src/services/worker.ts", 5, "EVENT_LOOP_BLOCKING_SYNC"),
+                ("src/services/worker.ts", 6, "EVENT_LOOP_BLOCKING_SYNC"),
+                ("src/services/worker.ts", 7, "EVENT_LOOP_BLOCKING_SYNC"),
+                ("src/services/worker.ts", 8, "EVENT_LOOP_BLOCKING_SYNC"),
+            ],
+        )
+
+    def test_external_io_in_db_tx_redos_python_mutable_default_effect_and_cache(self):
+        added = {
+            "src/payments/tx.ts": [
+                (1, "await db.transaction(async (tx) => {"),
+                (2, "  await tx.insert(orders).values(payload);"),
+                (3, "  await fetch('https://billing.example/charge', { method: 'POST' });"),
+                (4, "});"),
+                (5, "await fetch('https://billing.example/notify', { signal: AbortSignal.timeout(2000) });"),
+            ],
+            "app/tx.py": [
+                (1, "async def settle(session):"),
+                (2, "    async with session.begin():"),
+                (3, "        await httpx.post('https://pay.example/hook', timeout=5.0)"),
+                (4, "def append_item(val, items=[], cache={}):"),
+                (5, "    items.append(val)"),
+                (6, "def safe_fn(items=None):"),
+                (7, "    return items or []"),
+                (8, "bad_re = re.compile(r'(\\w+)*$')"),
+                (9, "ok_re = re.compile(r'^[a-z0-9_-]+$')"),
+            ],
+            "src/regex_and_cache.ts": [
+                (1, "const itemCache = new Map<string, string>();"),
+                (4, "const r1 = new RegExp('([a-z]+)+');"),
+                (5, "const r2 = /(.+)+/;"),
+                (6, "const r3 = /^[a-z0-9_-]+$/;"),
+                (7, "const url = 'https://example.com/a/b';"),
+                (8, "const calc = (a + b) * c;"),
+                (9, "export function put(k: string, v: string) { itemCache.set(k, v); }"),
+            ],
+            "src/bounded_cache.ts": [
+                (1, "const boundedCache = new Map<string, string>();"),
+                (2, "const maxEntries = 100;"),
+                (3, "export function putBounded(k: string, v: string) { boundedCache.set(k, v); boundedCache.delete(k); }"),
+            ],
+            "src/components/Widget.tsx": [
+                (1, "useEffect(() => {"),
+                (2, "  fetch('/api/items').then((r) => r.json()).then(setItems);"),
+                (3, "}, [query]);"),
+                (5, "useEffect(() => {"),
+                (6, "  const controller = new AbortController();"),
+                (7, "  fetch('/api/items', { signal: controller.signal }).then(setItems);"),
+                (8, "  return () => controller.abort();"),
+                (9, "}, [query]);"),
+            ],
+        }
+        hits = scan_async_and_perf_risks(added)
+        summary = [(h["file"], h["line"], h["rule"]) for h in hits]
+        self.assertEqual(
+            summary,
+            [
+                ("app/tx.py", 3, "EXTERNAL_IO_IN_DB_TX"),
+                ("app/tx.py", 4, "PYTHON_MUTABLE_DEFAULT_ARG"),
+                ("app/tx.py", 8, "REDOS_NESTED_QUANTIFIER"),
+                ("src/components/Widget.tsx", 1, "USE_EFFECT_FETCH_NO_ABORT"),
+                ("src/payments/tx.ts", 3, "EXTERNAL_IO_IN_DB_TX"),
+                ("src/regex_and_cache.ts", 1, "UNBOUNDED_IN_MEMORY_CACHE"),
+                ("src/regex_and_cache.ts", 4, "REDOS_NESTED_QUANTIFIER"),
+                ("src/regex_and_cache.ts", 5, "REDOS_NESTED_QUANTIFIER"),
+            ],
+        )
+
+    def test_v261_rule_packs_probes_and_repo_audit_integration(self):
+        hits = scan_extra_rules(
+            {
+                "migrations/0010_idx.sql": [
+                    (1, "CREATE INDEX idx_orders_user_id ON orders (user_id);"),
+                    (2, "CREATE UNIQUE INDEX CONCURRENTLY idx_orders_code ON orders (code);"),
+                ],
+                "src/api/client.ts": [
+                    (1, "const res = await axios.get('https://api.example/items');"),
+                    (2, "const ok = await axios.get('https://api.example/items', { timeout: 5000 });"),
+                    (3, "const users = await prisma.user.findMany();"),
+                    (4, "const page = await prisma.user.findMany({ take: 50 });"),
+                ],
+                "app/client.py": [
+                    (1, "async with httpx.AsyncClient() as c:"),
+                    (2, "    await httpx.get('https://api.example/ping', timeout=3.0)"),
+                ],
+                "src/ui/IconBar.tsx": [
+                    (1, "import _ from 'lodash';"),
+                    (2, "import * as Icons from 'lucide-react';"),
+                    (3, "import debounce from 'lodash/debounce';"),
+                    (4, "import { Search } from 'lucide-react';"),
+                ],
+            },
+            settings={"builtin_rule_packs": "auto"},
+            detected_stacks=["Backend API (Node/TypeScript)", "Next.js / React", "Python"],
+        )
+        summary = [(h["file"], h["line"], h["rule"]) for h in hits]
+        self.assertEqual(
+            summary,
+            [
+                ("app/client.py", 1, "AXIOS_OR_HTTPX_MISSING_TIMEOUT"),
+                ("migrations/0010_idx.sql", 1, "PG_INDEX_WITHOUT_CONCURRENTLY"),
+                ("src/api/client.ts", 1, "AXIOS_OR_HTTPX_MISSING_TIMEOUT"),
+                ("src/api/client.ts", 3, "ORM_UNBOUNDED_FIND_MANY"),
+                ("src/ui/IconBar.tsx", 1, "HEAVY_BARREL_IMPORT"),
+                ("src/ui/IconBar.tsx", 2, "HEAVY_BARREL_IMPORT"),
+            ],
+        )
+
+        matched_probes = select_adversarial_probes(
+            ["src/workers/sync.ts"],
+            added_lines_blob="await Promise.all(items.map((x) => work(x)));",
+        )
+        self.assertTrue(any(p["id"] == "async_concurrency_and_perf" for p in matched_probes))
+
+        tmp_repo = Path(tempfile.mkdtemp(prefix="cr-v261-audit-"))
+        try:
+            subprocess.run(["git", "init", "-b", "main"], cwd=tmp_repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "qa.test@example.com"], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "config", "user.name", "QA Tester"], cwd=tmp_repo, check=True)
+            (tmp_repo / "package.json").write_text('{"name":"demo","dependencies":{"fastify":"5.0.0"}}\n', encoding="utf-8")
+            (tmp_repo / "src" / "workers").mkdir(parents=True)
+            (tmp_repo / "src" / "workers" / "batch.ts").write_text(
+                "export async function run(items: string[]) {\n  items.forEach(async (i) => { await fetch(i); });\n}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=tmp_repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_repo, check=True, capture_output=True)
+
+            receipt = run_repo_audit(tmp_repo, run_gates=False, dep_audit=False)
+            audit_rules = {f["rule"] for f in receipt["static_scan"]["findings"]}
+            self.assertIn("ASYNC_FOREACH_UNHANDLED", audit_rules)
+            self.assertTrue(any(p["id"] == "async_concurrency_and_perf" for p in receipt["adversarial_probes"]))
         finally:
             shutil.rmtree(tmp_repo, ignore_errors=True)
 

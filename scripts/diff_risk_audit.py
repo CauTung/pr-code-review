@@ -858,6 +858,339 @@ def scan_orm_and_async_risks(added_lines: Dict[str, List[Tuple[int, str]]]) -> L
     return findings
 
 
+_JS_TS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+_JS_TS_UI_EXTS = (".tsx", ".jsx", ".ts", ".js")
+_REDOS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".php", ".go")
+_SCRIPT_CONFIG_PATH_RE = re.compile(
+    r"(?:^|/)(?:scripts|bin|migrations)/|\.(?:config)\.[a-z]+$|(?:gulpfile|webpack|vite|rollup|esbuild)",
+    re.IGNORECASE,
+)
+
+_JS_AWAIT_ASSIGN_RE = re.compile(
+    r"^\s*(?:const|let|var)\s+(?:([A-Za-z_$][A-Za-z0-9_$]*)|[\{\[]([^\}\]]+)[\}\]])\s*=\s*await\s+(.+)$"
+)
+_PY_AWAIT_ASSIGN_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_,\s]*)\s*=\s*await\s+(.+)$")
+_AWAIT_WATERFALL_EXEMPT_RE = re.compile(
+    r"(?:\bPromise\.(?:all|allSettled)\b|\basyncio\.gather\b|\bTaskGroup\b|\b(?:tx|trx|txn)\.)"
+)
+_ASYNC_FOREACH_RE = re.compile(r"\.forEach\s*\(\s*async\b")
+_JS_UNBOUNDED_PROMISE_ALL_RE = re.compile(r"\bPromise\.(?:all|allSettled)\s*\(\s*[A-Za-z0-9_$.]+\s*\.\s*map\s*\(")
+_JS_CONCURRENCY_GUARD_RE = re.compile(r"(?i)(?:limit|plimit|chunk|batch|slice\(|concurrency)")
+_PY_UNBOUNDED_GATHER_RE = re.compile(r"\basyncio\.gather\s*\(\s*\*\s*\[")
+_PY_CONCURRENCY_GUARD_RE = re.compile(r"(?i)(?:sem|semaphore|chunk|batch|\[:)")
+_HEAVY_SYNC_CPU_RE = re.compile(
+    r"\b(?:bcrypt\.(?:hashSync|compareSync|genSaltSync)|crypto\.(?:pbkdf2Sync|scryptSync|generateKeyPairSync)|zlib\.(?:gzipSync|gunzipSync|deflateSync|inflateSync|brotliCompressSync|brotliDecompressSync))\s*\("
+)
+_SYNC_FS_EXEC_RE = re.compile(
+    r"\b(?:fs\.(?:readFileSync|writeFileSync|readdirSync|statSync|copyFileSync)|child_process\.(?:execSync|spawnSync))\s*\("
+)
+_JS_TX_START_RE = re.compile(r"\.(?:transaction|\$transaction)\s*\(\s*async\b")
+_PY_TX_START_RE = re.compile(r"\b(?:async\s+)?with\s+[^\n]*\.(?:begin|begin_nested|atomic)\s*\(")
+_EXTERNAL_IO_IN_TX_RE = re.compile(
+    r"\b(?:fetch\s*\(|axios\.(?:get|post|put|patch|delete|request)\s*\(|got\s*\(|undici\.|requests\.(?:get|post|put|patch|delete|request)\s*\(|httpx\.)"
+)
+_REGEX_CTOR_RE = re.compile(
+    r"""(?:re\.(?:compile|match|search|fullmatch|sub)\s*\(\s*(?:r|u|f)?(["'])((?:\\.|(?!\1)[^\\\n])+)\1|\bnew\s+RegExp\s*\(\s*(["'])((?:\\.|(?!\3)[^\\\n])+)\3)"""
+)
+_JS_REGEX_LITERAL_RE = re.compile(r"(?<![:/])(?<=[=(,:\s])/((?:\\.|[^/\\\n])+)/[gimsuy]*")
+_NESTED_QUANTIFIER_RE = re.compile(
+    r"\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,\d*\})(?:[^()\\]|\\.)*\)(?:[+*]|\{\d+,\d*\})"
+)
+_PY_MUTABLE_DEFAULT_RE = re.compile(
+    r"^\s*(?:async\s+)?def\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*=\s*(?:\[\s*\]|\{\s*\}|set\s*\(\s*\))"
+)
+_USE_EFFECT_RE = re.compile(r"\buseEffect\s*\(")
+_USE_EFFECT_CLOSE_RE = re.compile(r"^\s*\}\s*(?:\)|,|;)")
+_USE_EFFECT_IO_RE = re.compile(r"\b(?:fetch\s*\(|axios\.)")
+_USE_EFFECT_ABORT_RE = re.compile(r"\b(?:AbortController|signal|cancelled|canceled|isMounted|didCancel|ignore)\b")
+_MODULE_MAP_SET_RE = re.compile(
+    r"^(?:export\s+)?(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*new\s+(?:Map|Set)\b"
+)
+_CACHE_BOUND_GUARD_RE = re.compile(
+    r"(?i)\b(?:max_?size|maxSize|maxEntries|maxItems|ttl|lru|evict|prune|clearInterval)\b"
+)
+
+
+def _extract_lhs_vars(raw_group: str, is_destructured: bool) -> List[str]:
+    if not raw_group:
+        return []
+    if not is_destructured:
+        return re.findall(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\b", raw_group)
+    out: List[str] = []
+    for seg in raw_group.split(","):
+        # Handle `{ key: alias = default }` and `[a = 1, ...rest]`
+        target = seg.split(":", 1)[-1].split("=", 1)[0]
+        out.extend(re.findall(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\b", target))
+    return out
+
+
+def _extract_regex_bodies(line: str, is_js_ts: bool) -> List[str]:
+    bodies: List[str] = []
+    for m in _REGEX_CTOR_RE.finditer(line):
+        body = m.group(2) if m.group(2) is not None else m.group(4)
+        if body:
+            bodies.append(body)
+    if is_js_ts:
+        for m in _JS_REGEX_LITERAL_RE.finditer(line):
+            full = m.group(0)
+            body = m.group(1)
+            if "http://" in full or "https://" in full or body.startswith("/"):
+                continue
+            bodies.append(body)
+    return bodies
+
+
+def scan_async_and_perf_risks(added_lines: Dict[str, List[Tuple[int, str]]]) -> List[Dict[str, Any]]:
+    """Detect async waterfalls, unbounded fan-out, event-loop blocking, external I/O in DB tx, ReDoS, and perf leaks."""
+    findings: List[Dict[str, Any]] = []
+
+    for file_path, numbered in sorted(added_lines.items()):
+        if is_ignored_path(file_path):
+            continue
+        low_path = file_path.lower()
+        is_js_ts = low_path.endswith(_JS_TS_EXTS)
+        is_js_ui = low_path.endswith(_JS_TS_UI_EXTS)
+        is_python = low_path.endswith(".py")
+        is_redos_lang = low_path.endswith(_REDOS_EXTS)
+        is_script_cfg = bool(_SCRIPT_CONFIG_PATH_RE.search(file_path.replace("\\", "/")))
+        is_handler_path = bool(HANDLER_PATH_RE.search(file_path))
+
+        non_comment_lines = [
+            raw
+            for _, raw in numbered
+            if raw.strip() and not raw.strip().startswith(("//", "#", "/*", "*"))
+        ]
+        file_blob = "\n".join(non_comment_lines)
+
+        # Sequential await waterfall state
+        run_count = 0
+        run_vars: List[str] = []
+        run_start_ln = 0
+        run_start_snippet = ""
+        run_indent = -1
+        last_await_ln = -1
+        run_reported = False
+
+        # DB transaction scope state
+        tx_indent: Optional[int] = None
+        tx_ttl = 0
+
+        def _reset_waterfall() -> None:
+            nonlocal run_count, run_vars, run_start_ln, run_start_snippet, run_indent, last_await_ln, run_reported
+            run_count = 0
+            run_vars = []
+            run_start_ln = 0
+            run_start_snippet = ""
+            run_indent = -1
+            last_await_ln = -1
+            run_reported = False
+
+        for idx, (ln, raw_txt) in enumerate(numbered):
+            stripped = raw_txt.strip()
+            if not stripped or stripped.startswith(("//", "#", "/*", "*")):
+                continue
+
+            indent = len(raw_txt) - len(raw_txt.lstrip(" \t"))
+
+            # Update DB tx scope before suppress check so scope boundaries remain accurate
+            in_tx_scope = False
+            if tx_indent is not None:
+                tx_ttl -= 1
+                if tx_ttl <= 0 or indent <= tx_indent:
+                    tx_indent = None
+                    tx_ttl = 0
+                else:
+                    in_tx_scope = True
+
+            if (is_js_ts and _JS_TX_START_RE.search(stripped)) or (is_python and _PY_TX_START_RE.search(stripped)):
+                tx_indent = indent
+                tx_ttl = 25
+
+            if any(tok in raw_txt for tok in SUPPRESS_TOKENS):
+                _reset_waterfall()
+                continue
+
+            # 1. SEQUENTIAL_AWAIT_WATERFALL
+            if is_js_ts or is_python:
+                m_await = _JS_AWAIT_ASSIGN_RE.match(raw_txt) if is_js_ts else _PY_AWAIT_ASSIGN_RE.match(raw_txt)
+                if m_await:
+                    if is_js_ts:
+                        rhs = m_await.group(3)
+                        new_vars = (
+                            _extract_lhs_vars(m_await.group(1), False)
+                            if m_await.group(1)
+                            else _extract_lhs_vars(m_await.group(2) or "", True)
+                        )
+                    else:
+                        rhs = m_await.group(2)
+                        new_vars = _extract_lhs_vars(m_await.group(1), False)
+
+                    if _AWAIT_WATERFALL_EXEMPT_RE.search(rhs):
+                        _reset_waterfall()
+                    else:
+                        if run_count > 0 and (indent != run_indent or (ln - last_await_ln) > 2):
+                            _reset_waterfall()
+                        has_dep = run_count > 0 and any(
+                            re.search(rf"\b{re.escape(v)}\b", rhs) for v in run_vars
+                        )
+                        if has_dep:
+                            run_count = 1
+                            run_vars = list(new_vars)
+                            run_start_ln = ln
+                            run_start_snippet = stripped[:120]
+                            run_indent = indent
+                            last_await_ln = ln
+                            run_reported = False
+                        else:
+                            if run_count == 0:
+                                run_start_ln = ln
+                                run_start_snippet = stripped[:120]
+                                run_indent = indent
+                                run_reported = False
+                            run_count += 1
+                            run_vars.extend(new_vars)
+                            last_await_ln = ln
+                            if run_count == 3 and not run_reported:
+                                findings.append({
+                                    "rule": "SEQUENTIAL_AWAIT_WATERFALL",
+                                    "severity": "WARN",
+                                    "file": file_path,
+                                    "line": run_start_ln,
+                                    "snippet": run_start_snippet,
+                                    "message": "3+ independent sequential `await` calls detected; consider `Promise.all`/`Promise.allSettled` or `asyncio.gather` to cut I/O waterfall latency.",
+                                })
+                                run_reported = True
+                else:
+                    _reset_waterfall()
+
+            # 2. ASYNC_FOREACH_UNHANDLED
+            if is_js_ts and _ASYNC_FOREACH_RE.search(stripped):
+                findings.append({
+                    "rule": "ASYNC_FOREACH_UNHANDLED",
+                    "severity": "WARN",
+                    "file": file_path,
+                    "line": ln,
+                    "snippet": stripped[:120],
+                    "message": "`.forEach(async ...)` ignores returned Promises (runs fire-and-forget and drops errors); use `for...of` or bounded `Promise.all`/`map`.",
+                })
+
+            # 3. UNBOUNDED_PROMISE_ALL
+            if is_js_ts and _JS_UNBOUNDED_PROMISE_ALL_RE.search(stripped) and not _JS_CONCURRENCY_GUARD_RE.search(raw_txt):
+                findings.append({
+                    "rule": "UNBOUNDED_PROMISE_ALL",
+                    "severity": "WARN",
+                    "file": file_path,
+                    "line": ln,
+                    "snippet": stripped[:120],
+                    "message": "Unbounded `Promise.all(items.map(...))` / `asyncio.gather(*[...])` fan-out can exhaust DB pools or trigger upstream rate limits; bound concurrency (e.g. `p-limit`, semaphore, or batch chunks).",
+                })
+            elif is_python and _PY_UNBOUNDED_GATHER_RE.search(stripped) and not _PY_CONCURRENCY_GUARD_RE.search(raw_txt):
+                findings.append({
+                    "rule": "UNBOUNDED_PROMISE_ALL",
+                    "severity": "WARN",
+                    "file": file_path,
+                    "line": ln,
+                    "snippet": stripped[:120],
+                    "message": "Unbounded `Promise.all(items.map(...))` / `asyncio.gather(*[...])` fan-out can exhaust DB pools or trigger upstream rate limits; bound concurrency (e.g. `p-limit`, semaphore, or batch chunks).",
+                })
+
+            # 4. EVENT_LOOP_BLOCKING_SYNC
+            if is_js_ts and not is_script_cfg:
+                if _HEAVY_SYNC_CPU_RE.search(stripped) or (not is_handler_path and _SYNC_FS_EXEC_RE.search(stripped)):
+                    findings.append({
+                        "rule": "EVENT_LOOP_BLOCKING_SYNC",
+                        "severity": "WARN",
+                        "file": file_path,
+                        "line": ln,
+                        "snippet": stripped[:120],
+                        "message": "Synchronous crypto, compression, or blocking FS/exec call stalls the JS event loop; use async/promisified APIs or offload to worker threads.",
+                    })
+
+            # 5. EXTERNAL_IO_IN_DB_TX
+            if in_tx_scope and _EXTERNAL_IO_IN_TX_RE.search(stripped):
+                findings.append({
+                    "rule": "EXTERNAL_IO_IN_DB_TX",
+                    "severity": "WARN",
+                    "file": file_path,
+                    "line": ln,
+                    "snippet": stripped[:120],
+                    "message": "External HTTP/network call inside a DB transaction holds locks and pool connections across network I/O; move outbound calls outside the transaction (or use an outbox/queue).",
+                })
+
+            # 6. REDOS_NESTED_QUANTIFIER
+            if is_redos_lang:
+                for body in _extract_regex_bodies(raw_txt, is_js_ts=is_js_ts):
+                    if _NESTED_QUANTIFIER_RE.search(body):
+                        findings.append({
+                            "rule": "REDOS_NESTED_QUANTIFIER",
+                            "severity": "WARN",
+                            "file": file_path,
+                            "line": ln,
+                            "snippet": stripped[:120],
+                            "message": "Regex contains nested quantifiers (catastrophic backtracking / ReDoS risk that can freeze the event loop on crafted input); rewrite with a linear pattern.",
+                        })
+                        break
+
+            # 7. PYTHON_MUTABLE_DEFAULT_ARG
+            if is_python and _PY_MUTABLE_DEFAULT_RE.match(raw_txt):
+                findings.append({
+                    "rule": "PYTHON_MUTABLE_DEFAULT_ARG",
+                    "severity": "WARN",
+                    "file": file_path,
+                    "line": ln,
+                    "snippet": stripped[:120],
+                    "message": "Mutable default argument (`=[]`/`={}`/`=set()`) in Python function persists across calls and leaks state between requests; default to `None` and initialize inside the function.",
+                })
+
+            # 8. USE_EFFECT_FETCH_NO_ABORT
+            if is_js_ui and _USE_EFFECT_RE.search(stripped):
+                window_lines: List[str] = []
+                suppressed_window = False
+                for w_idx, (_, w_raw) in enumerate(numbered[idx : idx + 21]):
+                    if any(tok in w_raw for tok in SUPPRESS_TOKENS):
+                        suppressed_window = True
+                        break
+                    window_lines.append(w_raw)
+                    if w_idx > 0:
+                        w_stripped = w_raw.strip()
+                        w_indent = len(w_raw) - len(w_raw.lstrip(" \t"))
+                        if w_stripped and w_indent <= indent and _USE_EFFECT_CLOSE_RE.match(w_raw):
+                            break
+                if not suppressed_window:
+                    window_txt = "\n".join(window_lines)
+                    if _USE_EFFECT_IO_RE.search(window_txt) and not _USE_EFFECT_ABORT_RE.search(window_txt):
+                        findings.append({
+                            "rule": "USE_EFFECT_FETCH_NO_ABORT",
+                            "severity": "WARN",
+                            "file": file_path,
+                            "line": ln,
+                            "snippet": stripped[:120],
+                            "message": "Async `fetch`/`axios` inside `useEffect` without `AbortController` or cancellation guard risks stale-response overwrites and state updates after unmount.",
+                        })
+
+            # 9. UNBOUNDED_IN_MEMORY_CACHE
+            if is_js_ts and indent == 0:
+                m_cache = _MODULE_MAP_SET_RE.match(stripped)
+                if m_cache:
+                    var_name = m_cache.group(1)
+                    mutated = re.search(rf"\b{re.escape(var_name)}\.(?:set|add)\s*\(", file_blob)
+                    has_evict = (
+                        _CACHE_BOUND_GUARD_RE.search(file_blob)
+                        or re.search(rf"\b{re.escape(var_name)}\.(?:delete|clear)\s*\(", file_blob)
+                    )
+                    if mutated and not has_evict:
+                        findings.append({
+                            "rule": "UNBOUNDED_IN_MEMORY_CACHE",
+                            "severity": "WARN",
+                            "file": file_path,
+                            "line": ln,
+                            "snippet": stripped[:120],
+                            "message": "Module-level `Map`/`Set` mutated with `.set()`/`.add()` without visible max-size, TTL, or eviction guard can grow unboundedly in long-lived processes.",
+                        })
+
+    return findings
+
+
 _RELATIVE_JS_IMPORT_RE = re.compile(
     r"""(?:from\s+['"](\.[^'"]+)['"]|\brequire\s*\(\s*['"](\.[^'"]+)['"]\s*\)|\bimport\s*\(\s*['"](\.[^'"]+)['"]\s*\))"""
 )
@@ -1025,6 +1358,7 @@ def scan_diff_risks(
     extra.extend(scan_dependency_manifests(file_lines))
     extra.extend(scan_prompt_injection_lines(file_lines))
     extra.extend(scan_orm_and_async_risks(file_lines))
+    extra.extend(scan_async_and_perf_risks(file_lines))
 
     delegated = _delegate_to_process_task(repo_dir, base_ref, head_sha)
     if delegated is not None:

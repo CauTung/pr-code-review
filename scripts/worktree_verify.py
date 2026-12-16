@@ -37,6 +37,7 @@ from diff_risk_audit import (
     scan_diff_risks,
     scan_extra_rules,
     scan_orm_and_async_risks,
+    scan_async_and_perf_risks,
     scan_transitive_import_rules,
 )
 from env_paths import resolve_forbidden_identity_terms, resolve_process_task_root, resolve_review_settings
@@ -1602,6 +1603,7 @@ def run_repo_audit(
     except Exception:
         pass
     extra.extend(scan_orm_and_async_risks(file_lines_non_test))
+    extra.extend(scan_async_and_perf_risks(file_lines_non_test))
     extra.extend(scan_transitive_import_rules(repo_dir, scoped_paths, settings=review_cfg))
     static_scan = _merge_extra(base_scan, extra)
 

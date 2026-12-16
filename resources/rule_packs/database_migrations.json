@@ -24,6 +24,13 @@
       "pattern": "(?i)^\\s*(?:DELETE\\s+FROM|UPDATE\\s+\\S+\\s+SET)\\b(?!.*\\bWHERE\\b)[^;]*;\\s*$",
       "message": "Unbounded `UPDATE`/`DELETE` without `WHERE` clause in SQL migration.",
       "severity": "CRITICAL"
+    },
+    {
+      "id": "PG_INDEX_WITHOUT_CONCURRENTLY",
+      "path_glob": ["*.sql"],
+      "pattern": "(?i)^\\s*CREATE\\s+(?:UNIQUE\\s+)?INDEX\\s+(?!CONCURRENTLY\\b)",
+      "message": "SQL `CREATE INDEX` without `CONCURRENTLY` acquires a table write lock during deployment on Postgres; verify table size or use `CREATE INDEX CONCURRENTLY`.",
+      "severity": "WARN"
     }
   ]
 }
