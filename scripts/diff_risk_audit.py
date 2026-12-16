@@ -691,17 +691,33 @@ def scan_extra_rules(
             ordered_pack_dicts.append(pack)
     combined_packs = [merged_pack_dicts[str(p.get("id") or "RULE_PACK")] for p in ordered_pack_dicts]
 
-    packs: List[Tuple[str, str, re.Pattern, str, List[str]]] = []
+    packs: List[Tuple[str, str, re.Pattern, str, List[str], Optional[re.Pattern], int]] = []
     for pack in combined_packs:
         try:
             pat = re.compile(str(pack["pattern"]))
         except re.error:
             continue
+        absent_pat: Optional[re.Pattern] = None
+        if pack.get("absent_pattern"):
+            try:
+                absent_pat = re.compile(str(pack["absent_pattern"]))
+            except re.error:
+                absent_pat = None
+        lookahead = int(pack.get("lookahead_lines") or 1)
+        lookahead = max(1, min(lookahead, 12))
         globs = pack.get("path_glob") or []
         if isinstance(globs, str):
             globs = [globs]
         sev = str(pack.get("severity") or "WARN").upper()
-        packs.append((str(pack.get("id") or "RULE_PACK"), sev if sev in ("WARN", "CRITICAL") else "WARN", pat, str(pack.get("message") or "Rule pack match."), list(globs)))
+        packs.append((
+            str(pack.get("id") or "RULE_PACK"),
+            sev if sev in ("WARN", "CRITICAL") else "WARN",
+            pat,
+            str(pack.get("message") or "Rule pack match."),
+            list(globs),
+            absent_pat,
+            lookahead,
+        ))
 
     findings: List[Dict[str, Any]] = []
     for file_path, numbered in sorted(file_lines.items()):
@@ -718,7 +734,7 @@ def scan_extra_rules(
         if _is_extra_skipped(file_path):
             continue
         is_structural = file_path.replace("\\", "/").lower().endswith(STRUCTURAL_PACK_EXTS)
-        for ln, raw in numbered:
+        for idx, (ln, raw) in enumerate(numbered):
             stripped = raw.strip()
             if not stripped or any(tok in raw for tok in SUPPRESS_TOKENS):
                 continue
@@ -738,11 +754,36 @@ def scan_extra_rules(
                                 "message": "Absolute environment origin hardcoded; use the project's base-URL helper/config.",
                             })
                             break
-            for rule_id, sev, pat, msg, globs in packs:
+            for rule_id, sev, pat, msg, globs, absent_pat, lookahead in packs:
                 if globs and not _path_matches(file_path, globs):
                     continue
-                if pat.search(raw):
-                    findings.append({"rule": rule_id, "severity": sev, "file": file_path, "line": ln, "snippet": stripped[:120], "message": msg})
+                m_rule = pat.search(raw)
+                if not m_rule:
+                    continue
+                if absent_pat is not None:
+                    win_parts: List[str] = []
+                    if m_rule.group(0).endswith("(") and lookahead > 1:
+                        depth = 1
+                        for w_off, (_, w_raw) in enumerate(numbered[idx : idx + lookahead]):
+                            seg = w_raw[m_rule.end():] if w_off == 0 else w_raw
+                            cut_idx = None
+                            for ch_i, ch in enumerate(seg):
+                                if ch == "(":
+                                    depth += 1
+                                elif ch == ")":
+                                    depth -= 1
+                                    if depth <= 0:
+                                        cut_idx = ch_i
+                                        break
+                            if cut_idx is not None:
+                                win_parts.append(seg[: cut_idx + 1])
+                                break
+                            win_parts.append(seg)
+                    else:
+                        win_parts = [w_raw for _, w_raw in numbered[idx : idx + lookahead]]
+                    if absent_pat.search("\n".join(win_parts)):
+                        continue
+                findings.append({"rule": rule_id, "severity": sev, "file": file_path, "line": ln, "snippet": stripped[:120], "message": msg})
     return findings
 
 

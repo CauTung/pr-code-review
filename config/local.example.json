@@ -23,6 +23,8 @@
     "gate_env_overrides": {},
     "generated_artifact_patterns": [],
     "production_origins": [],
-    "risk_rule_packs": []
+    "risk_rule_packs": [],
+    "extra_pre_dev_statuses": [],
+    "mr_dedicate_markers": []
   }
 }

@@ -13,6 +13,7 @@ Portable bridge to `task_sync.py` (resolved dynamically via `env_paths.py`):
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -47,12 +48,46 @@ PRE_DEV_STATUSES = {
     "waiting for estimate",
     "estimating",
     "estimate",
-    "waiting wgt confirm et",
     "waiting client confirm et",
     "estimate confirmed",
     "on hold",
-    "pending for wgt pm",
 }
+
+
+def _resolve_pre_dev_statuses(review_cfg: Dict[str, Any], task_sync_cfg: Dict[str, Any]) -> set[str]:
+    statuses = set(PRE_DEV_STATUSES)
+    raw_lists = [
+        review_cfg.get("extra_pre_dev_statuses") or [],
+        ((task_sync_cfg.get("clickup") or {}).get("pre_dev_statuses") or []),
+    ]
+    env_extra = (os.environ.get("CR_PRE_DEV_STATUSES") or "").strip()
+    if env_extra:
+        raw_lists.append([s.strip() for s in env_extra.split(",") if s.strip()])
+    for items in raw_lists:
+        if isinstance(items, list):
+            for st in items:
+                norm = re.sub(r"\s+", " ", str(st or "").strip().lower())
+                if norm:
+                    statuses.add(norm)
+    return statuses
+
+
+def _resolve_mr_dedicate_markers(review_cfg: Dict[str, Any], task_sync_cfg: Dict[str, Any]) -> List[str]:
+    markers = ["[jiramr]"]
+    raw_lists = [
+        review_cfg.get("mr_dedicate_markers") or [],
+        ((task_sync_cfg.get("clickup") or {}).get("mr_dedicate_markers") or []),
+    ]
+    env_extra = (os.environ.get("CR_MR_DEDICATE_MARKERS") or "").strip()
+    if env_extra:
+        raw_lists.append([s.strip() for s in env_extra.split(",") if s.strip()])
+    for items in raw_lists:
+        if isinstance(items, list):
+            for tok in items:
+                low = str(tok or "").strip().lower()
+                if low and low not in markers:
+                    markers.append(low)
+    return markers
 
 LOCAL_PATH_LEAK_RE = re.compile(
     r"(?:file:///\S+|/(?:var|home|Users|opt|srv|mnt)/[^\s)\"']+|[A-Za-z]:\\[^\s)\"']+|\btasks/[A-Za-z0-9_-]+/\S+|\bevidence/(?:changelog|screenshots|probes|\.probes)/\S+)",
@@ -293,14 +328,13 @@ def inspect_clickup_task(
     agents_text = ""
     if repo_dir and (repo_dir / "AGENTS.md").is_file():
         agents_text = (repo_dir / "AGENTS.md").read_text(encoding="utf-8", errors="ignore")
-    is_mr_dedicate = bool(
-        "[jiramr]" in summary.lower()
-        or "[jiramr]" in ticket_md.lower()
-        or "mr resouce allocate" in ticket_md.lower()
-        or "moustacherepublic" in agents_text.lower()
-    )
+    review_cfg = resolve_review_settings(repo_dir)
+    dedicate_markers = _resolve_mr_dedicate_markers(review_cfg, cfg)
+    dedicate_blob = f"{summary}\n{ticket_md}\n{agents_text}".lower()
+    is_mr_dedicate = any(marker in dedicate_blob for marker in dedicate_markers)
 
-    needs_in_progress_first = bool(status_norm and status_norm in PRE_DEV_STATUSES)
+    pre_dev_statuses = _resolve_pre_dev_statuses(review_cfg, cfg)
+    needs_in_progress_first = bool(status_norm and status_norm in pre_dev_statuses)
     already_reviewed_or_later = status_norm in {
         "internal reviewed/merged",
         "ready for test",
@@ -630,7 +664,7 @@ def validate_clickup_draft(
 
     if is_mr_dedicate and target_status:
         errors.append(
-            "MR Dedicate project ([JiraMR] / Moustache Republic) detected: ClickUp internal status transitions are strictly forbidden."
+            "MR Dedicate project ([JiraMR] / policy exempt) detected: ClickUp internal status transitions are strictly forbidden."
         )
 
     if target_status:
@@ -648,7 +682,7 @@ def validate_clickup_draft(
             if not any(h in low_txt for h in ("review focus:", "please review focus on:")):
                 errors.append("Missing mandatory changelog section `Review focus:`.")
 
-    review_cfg = resolve_review_settings(p.parents[4] if len(p.parts) >= 5 else None)
+    review_cfg = resolve_review_settings(p.parents[4] if len(p.parents) > 4 else None)
     len_warn = clickup_length_warning(text, int(review_cfg.get("clickup_max_lines") or 15))
     if len_warn and warnings_out is not None:
         warnings_out.append(len_warn)

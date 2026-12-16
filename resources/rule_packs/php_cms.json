@@ -6,9 +6,9 @@
   "rules": [
     {
       "id": "PHP_JSON_ENCODE_NO_HEX_TAG",
-      "path_glob": ["*.php"],
-      "pattern": "\\b(?:wp_)?json_encode\\s*\\((?![^)]*JSON_HEX_TAG)",
-      "message": "`json_encode()` without `JSON_HEX_TAG`; if emitted inside HTML/JSON-LD `<script>`, include `JSON_HEX_TAG`.",
+      "path_glob": ["*.php", "*.phtml", "*.blade.php"],
+      "pattern": "(?:(?:echo|print|<\\?=)\\s*(?:wp_)?json_encode\\s*\\((?![^)]*JSON_HEX_TAG)|<script[^>]*>[^\\n]*(?:wp_)?json_encode\\s*\\((?![^)]*JSON_HEX_TAG))",
+      "message": "`json_encode()` echoed into HTML/template without `JSON_HEX_TAG`; include `JSON_HEX_TAG` to prevent script-tag breakout.",
       "severity": "WARN"
     },
     {

@@ -26,6 +26,7 @@ from pathlib import Path
 import re
 import select
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -153,37 +154,51 @@ class RawCDPSession:
         payload = json.dumps({"id": target_id, "method": method, "params": params or {}}).encode("utf-8")
         self._send_frame(0x1, payload)
 
+        deadline = time.monotonic() + float(self.timeout)
         chunks: List[bytes] = []
-        while True:
-            b1, b2 = struct.unpack("!BB", self._read_exact(2))
-            fin = bool(b1 & 0x80)
-            opcode = b1 & 0x0F
-            ln = b2 & 0x7F
-            if ln == 126:
-                ln = struct.unpack("!H", self._read_exact(2))[0]
-            elif ln == 127:
-                ln = struct.unpack("!Q", self._read_exact(8))[0]
-            if b2 & 0x80:
-                m = self._read_exact(4)
-                frame_data = bytes(b ^ m[i & 3] for i, b in enumerate(self._read_exact(ln)))
-            else:
-                frame_data = self._read_exact(ln)
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"CDP call '{method}' timed out after {self.timeout}s waiting for id={target_id}")
+                try:
+                    self.sock.settimeout(remaining)
+                except Exception:
+                    pass
+                b1, b2 = struct.unpack("!BB", self._read_exact(2))
+                fin = bool(b1 & 0x80)
+                opcode = b1 & 0x0F
+                ln = b2 & 0x7F
+                if ln == 126:
+                    ln = struct.unpack("!H", self._read_exact(2))[0]
+                elif ln == 127:
+                    ln = struct.unpack("!Q", self._read_exact(8))[0]
+                if b2 & 0x80:
+                    m = self._read_exact(4)
+                    frame_data = bytes(b ^ m[i & 3] for i, b in enumerate(self._read_exact(ln)))
+                else:
+                    frame_data = self._read_exact(ln)
 
-            if opcode == 0x9:
-                self._send_frame(0xA, frame_data)
-                continue
-            if opcode == 0x8:
-                raise ConnectionError("CDP WebSocket closed by Chrome")
-            if opcode in (0x0, 0x1):
-                chunks.append(frame_data)
-                if fin:
-                    raw = b"".join(chunks)
-                    chunks = []
-                    msg = json.loads(raw.decode("utf-8", errors="replace"))
-                    if msg.get("id") == target_id:
-                        if "error" in msg:
-                            raise RuntimeError(f"CDP error calling {method}: {msg['error']}")
-                        return msg.get("result") or {}
+                if opcode == 0x9:
+                    self._send_frame(0xA, frame_data)
+                    continue
+                if opcode == 0x8:
+                    raise ConnectionError("CDP WebSocket closed by Chrome")
+                if opcode in (0x0, 0x1):
+                    chunks.append(frame_data)
+                    if fin:
+                        raw = b"".join(chunks)
+                        chunks = []
+                        msg = json.loads(raw.decode("utf-8", errors="replace"))
+                        if msg.get("id") == target_id:
+                            if "error" in msg:
+                                raise RuntimeError(f"CDP error calling {method}: {msg['error']}")
+                            return msg.get("result") or {}
+        finally:
+            try:
+                self.sock.settimeout(self.timeout)
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -192,21 +207,46 @@ class RawCDPSession:
 
 
 def _pid_owns_our_profile(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    profile_token = str(PROFILE_DIR)
     if sys.platform.startswith("linux"):
         cmdline_file = Path(f"/proc/{pid}/cmdline")
         if not cmdline_file.exists():
             return False
         try:
             raw = cmdline_file.read_bytes().decode("utf-8", errors="ignore")
-            return str(PROFILE_DIR) in raw
+            return profile_token in raw
         except Exception:
             return False
-    # Portable fallback on macOS/Windows: check via ps or process existence
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "command="],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            return res.returncode == 0 and profile_token in (res.stdout or "")
+        except Exception:
+            return False
+    if sys.platform.startswith("win"):
+        try:
+            res = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            return res.returncode == 0 and profile_token.lower() in (res.stdout or "").lower()
+        except Exception:
+            return False
+    return False
 
 
 def stop_review_chrome_daemon() -> None:
@@ -215,13 +255,20 @@ def stop_review_chrome_daemon() -> None:
             info = json.loads(DAEMON_STATE_FILE.read_text(encoding="utf-8"))
             pid = int(info.get("pid") or 0)
             if pid > 0 and _pid_owns_our_profile(pid):
-                try:
-                    os.kill(pid, 15)
-                    time.sleep(0.25)
-                    if _pid_owns_our_profile(pid):
-                        os.kill(pid, 9)
-                except OSError:
-                    pass
+                if sys.platform.startswith("win"):
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pid), "/T", "/F"],
+                        capture_output=True,
+                        timeout=5,
+                    )
+                else:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                        time.sleep(0.25)
+                        if _pid_owns_our_profile(pid):
+                            os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
         except Exception:
             pass
         DAEMON_STATE_FILE.unlink(missing_ok=True)
@@ -891,12 +938,20 @@ class GitLabClient:
             if resolved_comment is not None:
                 comment_res = self.post_comment_text(resolved_comment, existing_info=info)
 
-            # Step 4: Approve MR
+            # Step 4: Approve MR (tolerate 404/405 on GitLab Free/CE where approvals endpoint is unavailable)
             st_app, app_resp = self.request_api("POST", self._api_path("/approve"), {"sha": live_sha})
             approved_ok = st_app < 300 or info.get("approved", False)
             if not approved_ok:
                 if "already approved" in json.dumps(app_resp).lower():
                     approved_ok = True
+                elif st_app == 409:
+                    raise GitLabSafetyLockError(
+                        mask_secrets(f"GitLab POST /approve SHA conflict on MR !{self.mr.iid} (HTTP {st_app}): {app_resp}")
+                    )
+                elif st_app not in (404, 405):
+                    raise RuntimeError(
+                        mask_secrets(f"GitLab POST /approve failed on MR !{self.mr.iid} (HTTP {st_app}): {app_resp}")
+                    )
 
             # Step 5: Merge MR with explicit `should_remove_source_branch`
             merge_payload = {

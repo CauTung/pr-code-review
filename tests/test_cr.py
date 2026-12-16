@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -57,7 +58,13 @@ from diff_risk_audit import (
     scan_test_integrity,
     scan_transitive_import_rules,
 )
-from env_paths import resolve_forbidden_identity_terms, resolve_process_task_root, resolve_review_settings, resolve_workspaces_roots
+from env_paths import (
+    resolve_default_gitlab_origin,
+    resolve_forbidden_identity_terms,
+    resolve_process_task_root,
+    resolve_review_settings,
+    resolve_workspaces_roots,
+)
 from findings import (
     CATEGORIES,
     TEMPLATES_DIR,
@@ -69,10 +76,11 @@ from findings import (
     mask_secrets,
     parse_findings,
     recurring_categories,
+    render_gitlab_markdown,
     select_adversarial_probes,
     validate_findings,
 )
-from gitlab_cdp import GitLabClient, validate_markdown_draft_file
+from gitlab_cdp import GitLabClient, GitLabSafetyLockError, RawCDPSession, stop_review_chrome_daemon, validate_markdown_draft_file
 from repo_resolver import (
     detect_repo_stack,
     discover_project_context_files,
@@ -128,6 +136,11 @@ class TestPortabilityAndEnvPaths(unittest.TestCase):
             "wgentech",
             "wgtcore",
             "wgt-dev",
+            "waiting wgt",
+            "wgt pm",
+            "moustacherepublic",
+            "moustache republic",
+            "mr resouce allocate",
             "jenyktran",
             "jennyktran",
             "jk-phase2",
@@ -2625,6 +2638,155 @@ class TestV261AsyncAndPerfHardening(unittest.TestCase):
             self.assertTrue(any(p["id"] == "async_concurrency_and_perf" for p in receipt["adversarial_probes"]))
         finally:
             shutil.rmtree(tmp_repo, ignore_errors=True)
+
+    def test_v261_hardening_env_aliases_findings_clickup_cdp_and_tightened_rules(self):
+        # 1. Env aliases: CR_WORKSPACES_ROOTS & CR_DEFAULT_GITLAB_URL
+        tmp = Path(tempfile.mkdtemp(prefix="cr-env-alias-"))
+        try:
+            with patch.dict(
+                os.environ,
+                {"CR_WORKSPACES_ROOTS": str(tmp), "CR_DEFAULT_GITLAB_URL": "https://git.alias.example/"},
+                clear=False,
+            ):
+                os.environ.pop("CR_WORKSPACES_ROOT", None)
+                os.environ.pop("CR_GITLAB_URL", None)
+                self.assertIn(tmp.resolve(), resolve_workspaces_roots())
+                self.assertEqual(resolve_default_gitlab_origin(), "https://git.alias.example")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        # 2. Findings: open Nice-to-fix & Spec Gap do NOT block APPROVED; DB URI without password is not masked; Runtime on REQUEST CHANGES
+        prev_doc = parse_findings(
+            "# Findings — MR !12 Round 1\nVerdict: REQUEST CHANGES\nSHA: a1b2c3d\nRuntime: NOT VERIFIED (check drawer)\n\n"
+            "## Verification\n- Ran & passed: lint\n- Ran & failed: none\n- Not run: none\n\n"
+            "## F1 [Must Fix] [dev-bug] [other] Bug\n- Location: `a.ts:1`\n- Scenario: crashes\n- Fix: guard\n- Status: open\n"
+            "## F2 [Nice-to-fix] [dev-bug] [other] Minor naming\n- Location: `a.ts:2`\n- Scenario: style\n- Fix: rename\n- Status: open\n"
+            "## F3 [Spec Gap] [spec-gap] [other] Optional export\n- Location: `a.ts:3`\n- Scenario: outside AC\n- Fix: CR\n- Status: open\n"
+        )
+        self.assertIn("Runtime: NOT VERIFIED (check drawer)", render_gitlab_markdown(prev_doc))
+        cur_approved = parse_findings(
+            "# Findings — MR !12 Round 2\nVerdict: APPROVED\nSHA: b2c3d4e\nRuntime: VERIFIED (drawer checked)\n\n"
+            "## Verification\n- Ran & passed: lint\n- Ran & failed: none\n- Not run: none\n\n"
+            "## F1 [Must Fix] [dev-bug] [other] Bug\n- Location: `a.ts:1`\n- Scenario: crashes\n- Fix: guard\n- Status: resolved\n"
+            "## F2 [Nice-to-fix] [dev-bug] [other] Minor naming\n- Location: `a.ts:2`\n- Scenario: style\n- Fix: rename\n- Status: open\n"
+            "## F3 [Spec Gap] [spec-gap] [other] Optional export\n- Location: `a.ts:3`\n- Scenario: outside AC\n- Fix: CR\n- Status: open\n"
+        )
+        errs_cf, _ = validate_findings(cur_approved, prev_doc=prev_doc)
+        self.assertEqual(errs_cf, [])
+
+        self.assertEqual(mask_secrets("postgres://longusername@localhost/app"), "postgres://longusername@localhost/app")
+        masked_pw = mask_secrets("postgres://admin:SecretPass99@localhost/app")
+        self.assertNotIn("SecretPass99", masked_pw)
+        self.assertIn("postgres://admin:", masked_pw)
+
+        # 3. ClickUp 5-part path must not raise IndexError
+        five_part = Path("/" if not sys.platform.startswith("win") else "C:/") / "t" / "evidence" / "changelog" / "note.md"
+        with patch.object(Path, "is_file", return_value=True), patch.object(
+            Path, "read_text", return_value="Verdict: APPROVED\nPull Request:\n- https://x\nScope:\n- s\nReview focus:\n- f\n"
+        ):
+            ok_5, errs_5 = validate_clickup_draft(five_part)
+            self.assertTrue(ok_5, f"Unexpected errors on 5-part path: {errs_5}")
+
+        # 4. Multiline FETCH_MISSING_ABORT_SIGNAL & AXIOS_OR_HTTPX_MISSING_TIMEOUT + tightened security/php rules
+        rule_hits = scan_extra_rules(
+            {
+                "src/api/ok_multi.ts": [
+                    (1, "await fetch(buildUrl(), {"),
+                    (2, "  method: 'POST',"),
+                    (3, "  signal: AbortSignal.timeout(3000),"),
+                    (4, "});"),
+                    (5, "await axios.get(url, {"),
+                    (6, "  timeout: 5000,"),
+                    (7, "});"),
+                    (8, "window.postMessage(data, { origin: '*' });"),
+                ],
+                "src/api/bad_multi.ts": [
+                    (1, "await fetch(buildUrl(), {"),
+                    (2, "  method: 'POST',"),
+                    (3, "  headers: { 'x-a': '1' },"),
+                    (4, "});"),
+                ],
+                "app/users.py": [
+                    (1, "create_user(email, verify=False)"),
+                    (2, "requests.get(url, verify=False)"),
+                ],
+                "app/ApiController.php": [
+                    (1, "$json = json_encode($payload);"),
+                    (2, "echo json_encode($payload);"),
+                ],
+            },
+            settings={"builtin_rule_packs": "auto"},
+            detected_stacks=["Backend API (Node/TypeScript)", "Python", "PHP"],
+        )
+        self.assertEqual(
+            [(h["file"], h["line"], h["rule"]) for h in rule_hits],
+            [
+                ("app/ApiController.php", 2, "PHP_JSON_ENCODE_NO_HEX_TAG"),
+                ("app/users.py", 2, "TLS_VERIFY_DISABLED"),
+                ("src/api/bad_multi.ts", 1, "FETCH_MISSING_ABORT_SIGNAL"),
+            ],
+        )
+
+        # 5. CDP deadline timeout & selective /approve error handling
+        fake_cdp = object.__new__(RawCDPSession)
+        fake_cdp.timeout = 0.05
+        fake_cdp._msg_id = 0
+        fake_cdp._send_frame = lambda *a, **kw: None  # type: ignore[method-assign]
+
+        class _DummySock:
+            def settimeout(self, t): pass
+
+        fake_cdp.sock = _DummySock()  # type: ignore[assignment]
+        event_frame = json.dumps({"method": "Page.frameNavigated"}).encode("utf-8")
+        # Fin+Text frame (0x81), length < 126
+        header = bytes([0x81, len(event_frame)])
+        frames = iter([header[:2], event_frame] * 50)
+        fake_cdp._read_exact = lambda n: (time.sleep(0.02), next(frames))[1]  # type: ignore[method-assign]
+        with self.assertRaises(TimeoutError):
+            fake_cdp.call("Runtime.evaluate", {})
+
+        parsed = parse_pr_url("https://gitlab.example.com/org/repo/-/merge_requests/78")
+        assert parsed is not None
+        gl = GitLabClient(parsed)
+        gl.token = "dummy-tok"
+
+        @contextmanager
+        def _noop_sess():
+            yield gl
+
+        gl.session = _noop_sess  # type: ignore[method-assign]
+        gl.inspect_mr = lambda: {  # type: ignore[method-assign]
+            "state": "opened", "head_sha": "abc1234567", "has_conflicts": False,
+            "target_branch": "main", "source_branch": "feat/a", "force_remove_source_branch": False, "approved": False,
+        }
+        gl.request_api = lambda m, p, b=None: (409, {"message": "SHA mismatch"}) if p.endswith("/approve") else (200, {})  # type: ignore[method-assign]
+        with self.assertRaises(GitLabSafetyLockError):
+            gl.approve_and_merge(expect_sha="abc1234")
+
+        gl.request_api = lambda m, p, b=None: (  # type: ignore[method-assign]
+            (404, {"message": "404 Not found"}) if p.endswith("/approve")
+            else ((200, {"state": "merged", "merge_commit_sha": "deadbeef"}) if p.endswith("/merge") else (200, {}))
+        )
+        res_404 = gl.approve_and_merge(expect_sha="abc1234")
+        self.assertEqual(res_404["state"], "merged")
+        self.assertFalse(res_404["approved"])
+
+        # Windows stop_review_chrome_daemon uses taskkill, never os.kill(..., 9)
+        tmp_prof = Path(tempfile.mkdtemp(prefix="cr-cdp-win-"))
+        try:
+            state_f = tmp_prof / ".chrome_daemon.json"
+            state_f.write_text(json.dumps({"pid": 4242, "port": 9222}), encoding="utf-8")
+            with patch("gitlab_cdp.PROFILE_DIR", tmp_prof), patch("gitlab_cdp.DAEMON_STATE_FILE", state_f), patch(
+                "gitlab_cdp.sys.platform", "win32"
+            ), patch("gitlab_cdp._pid_owns_our_profile", return_value=True), patch(
+                "gitlab_cdp.subprocess.run"
+            ) as mock_run, patch("gitlab_cdp.os.kill") as mock_kill:
+                stop_review_chrome_daemon()
+                mock_kill.assert_not_called()
+                mock_run.assert_called_once()
+                self.assertEqual(mock_run.call_args[0][0][0], "taskkill")
+        finally:
+            shutil.rmtree(tmp_prof, ignore_errors=True)
 
 
 if __name__ == "__main__":

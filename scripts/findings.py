@@ -87,7 +87,7 @@ SECRET_MASK_RES: List[re.Pattern] = [
     re.compile(r"xox[baprs]-[A-Za-z0-9\-]{10,}"),
     re.compile(r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{16,}"),
-    re.compile(r"((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp)://[^:\s/@\"']+:?)([^@\s/\"']{6,})(?=@)"),
+    re.compile(r"((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp)://[^:\s/@\"']+:)([^@\s/\"']{6,})(?=@)"),
     re.compile(
         r"""(?i)((?:access|refresh|api|auth|client|hash|encryption|signing|session|smtp|jwt|webhook|aws|private)?[_-]?(?:token|secret|password|passwd|api[_-]?key|encryption[_-]?key)["']?\s*[:=]\s*["']?)([A-Za-z0-9._\-/+=]{12,})"""
     ),
@@ -361,7 +361,14 @@ def validate_findings(
                 continue
             if pf["id"] not in cur_by_id:
                 errors.append(f"Carry-forward: prior finding {pf['id']} ({pf['severity']}) missing from this round.")
-            elif cur_by_id[pf["id"]]["status"] == "open" and verdict.startswith("APPROVED"):
+            elif (
+                cur_by_id[pf["id"]]["status"] == "open"
+                and verdict.startswith("APPROVED")
+                and (
+                    cur_by_id[pf["id"]].get("severity") in ("Must Fix", "Should Fix")
+                    or pf.get("severity") in ("Must Fix", "Should Fix")
+                )
+            ):
                 errors.append(f"Carry-forward: prior finding {pf['id']} still `open`.")
         cur_ran = {_gate_key(g) for g in doc["verification"]["passed"] + doc["verification"]["failed"]}
         cur_not_run = {_gate_key(g): g for g in doc["verification"]["not_run"]}
@@ -486,8 +493,9 @@ def render_gitlab_markdown(doc: Dict[str, Any], target_branch: str = "", round_n
     else:
         lines = [f"### Verdict: {verdict}"]
 
-    if verdict.startswith("APPROVED") and doc.get("runtime"):
-        lines.append(f"Runtime: {doc['runtime']}")
+    runtime_val = (doc.get("runtime") or "").strip()
+    if runtime_val and (verdict.startswith("APPROVED") or runtime_val.upper() != "N/A"):
+        lines.append(f"Runtime: {runtime_val}")
     lines.append("")
 
     if doc.get("has_verification"):

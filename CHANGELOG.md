@@ -9,6 +9,11 @@
   - Added `async_concurrency_and_perf` adversarial probe suite (`priority: 45`) and updated [`references/review_checklist.md`](references/review_checklist.md) §0 with async concurrency, DB index/tx lock, and zero-log external profiling guidance (`perf_hooks`/`monitorEventLoopDelay`, `pyinstrument`/`loop.slow_callback_duration`, `vitest bench`/`pytest-benchmark`).
 - **Tests ([tests/test_cr.py](tests/test_cr.py)):**
   - Added `TestV261AsyncAndPerfHardening` covering positive detections and non-false-positive controls for all new rules, rule packs, probes, and `run_repo_audit()` integration.
+- **Hardening, Portability & Rule Precision Fixes ([scripts/*.py](scripts/cr.py), `resources/rule_packs/*.json`, [.github/workflows/ci.yml](.github/workflows/ci.yml)):**
+  - Removed remaining internal agency/client strings from [`clickup_bridge.py`](scripts/clickup_bridge.py) (configurable via `extra_pre_dev_statuses` / `mr_dedicate_markers`), fixed `validate_clickup_draft()` 5-part path `IndexError`, and supported both `CR_WORKSPACES_ROOTS`/`CR_WORKSPACES_ROOT` and `CR_DEFAULT_GITLAB_URL`/`CR_GITLAB_URL` aliases in [`env_paths.py`](scripts/env_paths.py).
+  - Fixed [`findings.py`](scripts/findings.py) so carry-forward open `Nice-to-fix`/`Spec Gap` findings never block `APPROVED`, DB URI `SECRET_MASK_RES` requires `:` before password masking, and `render_gitlab_markdown()` emits non-`N/A` `Runtime:` on `REQUEST CHANGES`.
+  - Hardened [`gitlab_cdp.py`](scripts/gitlab_cdp.py) with an overall deadline in `RawCDPSession.call()`, cross-platform `ps`/PowerShell profile ownership checks and `taskkill` on Windows, and selective `POST /approve` error handling (`409` fails fast while tolerating GitLab Free `404`/`405`).
+  - Added paren-balanced `lookahead_lines` + `absent_pattern` support in [`diff_risk_audit.py`](scripts/diff_risk_audit.py) for multi-line `FETCH_MISSING_ABORT_SIGNAL` / `AXIOS_OR_HTTPX_MISSING_TIMEOUT`, tightened `CORS_WILDCARD_ORIGIN`, `TLS_VERIFY_DISABLED`, and `PHP_JSON_ENCODE_NO_HEX_TAG`, and added cross-OS GitHub Actions CI.
 
 ## `v2.6.0` — `2026-12-15`
 

@@ -21,12 +21,15 @@ Portable, stack-agnostic Senior Tech Lead PR/MR code review & merge skill powere
 
 ## Machine Config & Auth (1-Time Setup)
 
-1. *(Optional)* Copy `config/local.example.json` to gitignored `config/local.json` (or set `CR_WORKSPACES_ROOTS`, `TASK_SYNC_ROOT`, `CR_CREDENTIALS_DIR`, `CR_DEFAULT_GITLAB_URL`), and optionally add `.cr.json` or `tasks/review-policy.json` in a repository/workspace for strict security profiles and targeted gates.
+1. *(Optional)* Copy `config/local.example.json` to gitignored `config/local.json` (or set `CR_WORKSPACES_ROOTS` / `CR_WORKSPACES_ROOT`, `TASK_SYNC_ROOT`, `CR_CREDENTIALS_DIR`, `CR_DEFAULT_GITLAB_URL` / `CR_GITLAB_URL`), and optionally add `.cr.json` or `tasks/review-policy.json` in a repository/workspace for strict security profiles and targeted gates.
 2. Authenticate GitLab once via Chrome sync or dedicated Chromium profile:
    ```bash
    python3 scripts/cr.py gitlab-sync-chrome
    python3 scripts/cr.py gitlab-login --url https://gitlab.com
    ```
+   *(Note: `gitlab-sync-chrome` works best on Linux; on Windows App-Bound Encryption or macOS Keychain-encrypted profiles, prefer `gitlab-login` or `GITLAB_TOKEN`.)*
+
+Inline suppression: append `// cr-ignore` or `# cr-ignore` (also honors `pt-ignore`, `nosec`, `noqa`) to waive an intentional non-security line rule; prompt-injection and Bidi Trojan Source checks never honor suppress tokens.
 
 ## Quick CLI Usage
 

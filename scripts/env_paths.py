@@ -8,8 +8,8 @@ dynamically on ANY machine (Linux / macOS / Windows) with ZERO hardcoded usernam
 
 Resolution priority (highest first):
 1. Explicit CLI arguments
-2. Environment variables (`CR_WORKSPACES_ROOT`, `TASK_SYNC_ROOT`, `CR_PROCESS_TASK_ROOT`,
-   `CR_CREDENTIALS_DIR`, `CR_GITLAB_URL`, `CHROME_BIN`, `CR_FORBIDDEN_IDENTITY_TERMS`)
+2. Environment variables (`CR_WORKSPACES_ROOTS` / `CR_WORKSPACES_ROOT`, `TASK_SYNC_ROOT`, `CR_PROCESS_TASK_ROOT`,
+   `CR_CREDENTIALS_DIR`, `CR_DEFAULT_GITLAB_URL` / `CR_GITLAB_URL`, `CHROME_BIN`, `CR_FORBIDDEN_IDENTITY_TERMS`)
 3. Machine-local untracked `config/local.json` (copy from `config/local.example.json`)
 4. Automatic relative discovery (sibling skills, `task-sync-tool/config.json`, `Path.cwd()` parent)
 """
@@ -80,7 +80,12 @@ def resolve_workspaces_roots(explicit_root: Optional[str] = None) -> List[Path]:
     if explicit_root:
         _add(_expand(explicit_root))
 
-    env_roots = os.environ.get("CR_WORKSPACES_ROOT") or os.environ.get("PT_WORKSPACES_ROOT") or ""
+    env_roots = (
+        os.environ.get("CR_WORKSPACES_ROOTS")
+        or os.environ.get("CR_WORKSPACES_ROOT")
+        or os.environ.get("PT_WORKSPACES_ROOT")
+        or ""
+    )
     for part in env_roots.split(os.pathsep):
         _add(_expand(part))
 
@@ -278,6 +283,8 @@ REVIEW_SETTING_DEFAULTS: Dict[str, object] = {
     "generated_artifact_patterns": [],
     "production_origins": [],
     "risk_rule_packs": [],
+    "extra_pre_dev_statuses": [],
+    "mr_dedicate_markers": [],
     "security_profile": "standard",
     "execution_trust_mode": "balanced",
     "critical_path_patterns": DEFAULT_CRITICAL_PATH_PATTERNS,
@@ -377,7 +384,14 @@ def resolve_review_settings(repo_dir: Optional[Path] = None) -> Dict[str, object
             if key == "risk_rule_packs" and isinstance(val, list):
                 out[key] = _merge_rule_packs(out.get(key), val)
                 continue
-            if key in ("generated_artifact_patterns", "production_origins", "targeted_gates", "test_env_files") and isinstance(val, list):
+            if key in (
+                "generated_artifact_patterns",
+                "production_origins",
+                "targeted_gates",
+                "test_env_files",
+                "extra_pre_dev_statuses",
+                "mr_dedicate_markers",
+            ) and isinstance(val, list):
                 cur = list(out.get(key) or [])  # type: ignore[arg-type]
                 for item in val:
                     if item not in cur:
@@ -432,7 +446,7 @@ def resolve_review_settings(repo_dir: Optional[Path] = None) -> Dict[str, object
 
 def resolve_default_gitlab_origin(repo_dir: Optional[Path] = None) -> Optional[str]:
     """Infer default GitLab origin URL from env, local config, or current repo git remote."""
-    env_url = (os.environ.get("CR_GITLAB_URL") or "").strip()
+    env_url = (os.environ.get("CR_DEFAULT_GITLAB_URL") or os.environ.get("CR_GITLAB_URL") or "").strip()
     if env_url:
         return env_url.rstrip("/")
 

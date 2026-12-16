@@ -14,14 +14,18 @@
     {
       "id": "FETCH_MISSING_ABORT_SIGNAL",
       "path_glob": ["*.ts", "*.js"],
-      "pattern": "\\bfetch\\s*\\([^)]*\\)(?!.*(?:signal|AbortSignal|timeout))",
+      "pattern": "\\bfetch\\s*\\(",
+      "lookahead_lines": 5,
+      "absent_pattern": "\\b(?:signal|AbortSignal|timeout)\\b",
       "message": "Outbound `fetch()` without `signal`/`AbortSignal.timeout` can hang workers on slow upstreams.",
       "severity": "WARN"
     },
     {
       "id": "AXIOS_OR_HTTPX_MISSING_TIMEOUT",
       "path_glob": ["*.ts", "*.js", "*.py"],
-      "pattern": "(?:\\baxios\\.(?:get|post|put|patch|delete|request)\\s*\\((?![^\\n;]*(?:timeout|signal))|\\bhttpx\\.(?:AsyncClient|Client|get|post|put|patch|delete|request)\\s*\\((?![^\\n;]*timeout))",
+      "pattern": "(?:\\baxios\\.(?:get|post|put|patch|delete|request)\\s*\\(|\\bhttpx\\.(?:AsyncClient|Client|get|post|put|patch|delete|request)\\s*\\()",
+      "lookahead_lines": 5,
+      "absent_pattern": "\\b(?:timeout|signal)\\b",
       "message": "Outbound `axios`/`httpx` call missing explicit `timeout`/`signal` can hang workers on slow upstreams.",
       "severity": "WARN"
     },
