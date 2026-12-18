@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from env_paths import (
     load_task_sync_config,
+    resolve_review_artifacts_dir,
     resolve_review_settings,
     resolve_task_sync_root,
     resolve_workspaces_roots,
@@ -687,7 +688,8 @@ def validate_clickup_draft(
                 errors.append("Missing mandatory changelog section `Review focus:`.")
 
     review_cfg = resolve_review_settings(p.parents[4] if len(p.parents) > 4 else None)
-    len_warn = clickup_length_warning(text, int(review_cfg.get("clickup_max_lines") or 15))
+    max_lines = int(review_cfg.get("tracker_max_lines") or review_cfg.get("clickup_max_lines") or 15)
+    len_warn = clickup_length_warning(text, max_lines)
     if len_warn and warnings_out is not None:
         warnings_out.append(len_warn)
 
@@ -712,6 +714,126 @@ def validate_clickup_draft(
         errors.extend(check_channel_draft(doc, text, channel="clickup"))
 
     return (len(errors) == 0), errors
+
+
+def scaffold_standalone_draft(
+    kind: str,
+    repo_dir: Optional[Path] = None,
+    out_dir: Optional[Path] = None,
+    iid: Optional[int] = None,
+    round_num: int = 1,
+    target_branch: str = "",
+    short_sha: str = "",
+    checks_summary: str = "",
+    scope_lines: Optional[List[str]] = None,
+    notes_lines: Optional[List[str]] = None,
+    overwrite: bool = False,
+    findings_file: Optional[Path] = None,
+    runtime_note: str = "",
+    language: str = "",
+    verdict: str = "",
+) -> Path:
+    """
+    Scaffold `findings` or PR comment drafts (`review`, `re-review`, `approved`) WITHOUT
+    requiring ClickUp or `task-sync-tool`. Writes into `out_dir` or `<repo>/.cr/pr_<iid>/changelog/`.
+    """
+    if out_dir:
+        c_dir = Path(out_dir).expanduser().resolve()
+        probes_dir = c_dir.parent / ".probes"
+    else:
+        artifacts_root = resolve_review_artifacts_dir(repo_dir=repo_dir, iid=iid)
+        c_dir = artifacts_root / "changelog"
+        probes_dir = artifacts_root / ".probes"
+    c_dir.mkdir(parents=True, exist_ok=True)
+    mr_tag = f"mr{iid}" if iid else "pr"
+
+    review_cfg = resolve_review_settings(repo_dir)
+    resolved_lang = (language or str(review_cfg.get("comment_language") or "")).strip() or "en"
+
+    if kind == "findings":
+        r_num = max(1, round_num)
+        prev_doc = None
+        if iid and r_num > 1:
+            prev_p = latest_prior_findings(c_dir, iid, before_round=r_num)
+            if prev_p:
+                prev_doc = load_findings(prev_p)
+        receipt = None
+        if probes_dir.is_dir():
+            pat = f"mr_{iid}_verify_*.json" if iid else "*verify_*.json"
+            pfs = sorted(probes_dir.glob(pat), key=lambda p: p.stat().st_mtime, reverse=True)
+            if pfs:
+                try:
+                    receipt = json.loads(pfs[0].read_text(encoding="utf-8"))
+                except Exception:
+                    receipt = None
+        return scaffold_findings_file(
+            c_dir,
+            iid=iid or 0,
+            round_num=r_num,
+            short_sha=short_sha or "HEAD",
+            receipt=receipt,
+            prev_doc=prev_doc,
+            language=resolved_lang,
+            overwrite=overwrite,
+        )
+
+    doc: Optional[Dict[str, Any]] = load_findings(findings_file) if findings_file else None
+    if kind == "review":
+        out_path = c_dir / f"{mr_tag}_review.md"
+        if doc is not None:
+            content = render_gitlab_markdown(doc, target_branch=target_branch, round_num=1)
+        else:
+            content = render_resource_template(
+                "pr_review.md",
+                {"checks_summary": checks_summary or "quality gate, merge check"},
+            )
+    elif kind == "re-review":
+        r_num = max(2, round_num)
+        out_path = c_dir / f"{mr_tag}_review_r{r_num}.md"
+        if doc is not None:
+            content = render_gitlab_markdown(doc, target_branch=target_branch, round_num=r_num)
+        else:
+            content = render_resource_template(
+                "pr_re_review.md",
+                {
+                    "round_num": str(r_num),
+                    "short_sha": short_sha or "HEAD",
+                    "checks_summary": checks_summary or "quality gate, merge check",
+                },
+            )
+    elif kind == "approved":
+        out_path = c_dir / f"{mr_tag}_approved.md"
+        if doc is not None:
+            content = render_gitlab_markdown(doc, target_branch=target_branch, round_num=round_num)
+        else:
+            v_str = verdict or "APPROVED"
+            rt_str = runtime_note or "N/A"
+            resolved_bullets = "\n".join(f"- {s}" for s in (scope_lines or ["All review items verified and resolved."]))
+            notes_block = ""
+            if notes_lines:
+                notes_block = "\n\n**Pre-release / Deployment Notes:**\n" + "\n".join(f"- {n}" for n in notes_lines)
+            content = render_resource_template(
+                "pr_approved.md",
+                {
+                    "verdict": v_str,
+                    "runtime_note": rt_str,
+                    "checks_summary": checks_summary or "quality gate, merge check",
+                    "short_sha": short_sha or "HEAD",
+                    "resolved_bullets": resolved_bullets,
+                    "target_branch": target_branch or "target",
+                    "notes_block": notes_block,
+                },
+            )
+    else:
+        raise ValueError(
+            f"Draft kind {kind!r} requires a ClickUp task folder (`tasks/<TASK_ID>/`). "
+            "Standalone mode supports: findings, review, re-review, approved."
+        )
+
+    if out_path.exists() and not overwrite:
+        return out_path
+    out_path.write_text(content, encoding="utf-8")
+    return out_path
 
 
 def post_clickup_update(

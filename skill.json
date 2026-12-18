@@ -23,9 +23,9 @@
     {
       "name": "cr",
       "entrypoint": "scripts/cr.py",
-      "description": "Unified CLI orchestrator wrapping 1-shot review, token-budgeted diff, 1-shot ship (optional GitLab/ClickUp channels), intake, verify, gitlab-*, and clickup-*.",
+      "description": "Unified CLI orchestrator wrapping 1-shot review, token-budgeted diff, 1-shot ship (GitLab/GitHub/Bitbucket PR + optional ClickUp/tracker channels), intake, verify, audit, draft, pr-*, gitlab-*, and clickup-*.",
       "args": [
-        "<review|diff|audit|ship|intake|verify|gitlab-login|gitlab-sync-chrome|gitlab-inspect|gitlab-comment|verify-merge|gitlab-approve-merge|clickup-status|clickup-draft|clickup-post>",
+        "<review|diff|audit|ship|intake|verify|draft|pr-inspect|pr-comment|pr-approve-merge|verify-merge|gitlab-login|gitlab-sync-chrome|gitlab-inspect|gitlab-comment|gitlab-approve-merge|clickup-status|clickup-draft|clickup-post>",
         "[TARGET]",
         "[OPTIONS]"
       ]
@@ -70,6 +70,12 @@
       "name": "gitlab_cdp",
       "entrypoint": "scripts/gitlab_cdp.py",
       "description": "Dual-transport GitLab REST API v4 + batched headless Chrome raw WebSocket CDP client with explicit pre-merge unchecking of Delete source branch, SHA lock, and optional comment deduplication.",
+      "args": []
+    },
+    {
+      "name": "pr_clients",
+      "entrypoint": "scripts/pr_clients.py",
+      "description": "Uniform GitHub (REST + gh CLI) and Bitbucket Cloud PR clients plus build_pr_client() router (GitLab default).",
       "args": []
     },
     {

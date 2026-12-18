@@ -397,7 +397,7 @@ def has_verdict_first(text: str) -> bool:
     return bool(re.match(r"^(?:#+\s*)?(?:\*\*)?Verdict\s*:", first_content_line(text), re.IGNORECASE))
 
 
-def check_channel_draft(doc: Dict[str, Any], draft_text: str, channel: str = "gitlab") -> List[str]:
+def check_channel_draft(doc: Dict[str, Any], draft_text: str, channel: str = "pr") -> List[str]:
     """Ensure a channel draft is a faithful rendering of the canonical findings file."""
     errors: List[str] = []
     if not has_verdict_first(draft_text):
@@ -416,8 +416,8 @@ def check_channel_draft(doc: Dict[str, Any], draft_text: str, channel: str = "gi
         if f["severity"] == "Must Fix" and f["status"] in ("open", "regressed") and f["id"] not in cited:
             errors.append(f"{channel}: open Must Fix {f['id']} is missing from the draft.")
     if doc.get("verdict", "").startswith("APPROVED") and doc.get("runtime"):
-        if channel == "gitlab" and "runtime:" not in draft_text.lower():
-            errors.append("gitlab: approval draft must repeat the `Runtime:` line.")
+        if channel in ("pr", "gitlab") and "runtime:" not in draft_text.lower():
+            errors.append(f"{channel}: approval draft must repeat the `Runtime:` line.")
         if "not verified" in (doc.get("runtime") or "").lower():
             top_lines = [
                 ln.strip().lower()
@@ -434,7 +434,7 @@ def check_channel_draft(doc: Dict[str, Any], draft_text: str, channel: str = "gi
 def clickup_length_warning(text: str, max_lines: int) -> Optional[str]:
     n = sum(1 for l in (text or "").splitlines() if l.strip())
     if max_lines and n > max_lines:
-        return f"ClickUp draft has {n} non-empty lines (budget {max_lines}); keep detail on GitLab and link it."
+        return f"Tracker draft has {n} non-empty lines (budget {max_lines}); keep detail on the PR comment and link it."
     return None
 
 
@@ -642,19 +642,20 @@ def recurring_categories(
         r = Path(root)
         if not r.is_dir():
             continue
-        for p in r.glob("*/evidence/changelog/mr*_r*.findings.md"):
-            try:
-                if p.stat().st_mtime < cutoff:
+        for pattern in ("*/evidence/changelog/mr*_r*.findings.md", "pr_*/changelog/mr*_r*.findings.md"):
+            for p in r.glob(pattern):
+                try:
+                    if p.stat().st_mtime < cutoff:
+                        continue
+                    doc = parse_findings(p.read_text(encoding="utf-8", errors="ignore"))
+                except Exception:
                     continue
-                doc = parse_findings(p.read_text(encoding="utf-8", errors="ignore"))
-            except Exception:
-                continue
-            m = ROUND_FILE_RE.match(p.name)
-            mr_key = f"{p.parent.parent.parent.name}:mr{m.group(1) if m else p.stem}"
-            for f in doc["findings"]:
-                cat = f.get("category") or ""
-                if cat and cat != "other":
-                    cat_to_mrs.setdefault(cat, set()).add(mr_key)
+                m = ROUND_FILE_RE.match(p.name)
+                mr_key = f"{p.parent.parent.parent.name}:mr{m.group(1) if m else p.stem}"
+                for f in doc["findings"]:
+                    cat = f.get("category") or ""
+                    if cat and cat != "other":
+                        cat_to_mrs.setdefault(cat, set()).add(mr_key)
     return {c: sorted(m) for c, m in sorted(cat_to_mrs.items()) if len(m) >= threshold}
 
 

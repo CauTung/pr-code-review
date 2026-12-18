@@ -12,6 +12,9 @@
   - Expanded `detect_repo_stack()` to cover Svelte/SvelteKit, Astro, Angular, Rust, Java/Kotlin, .NET/C#, Ruby/Rails, Mobile (React Native/Expo, Flutter/Dart, iOS/Swift), and Containers/CI alongside existing web, CMS, Python, Go, and IaC stacks.
   - Added 7 built-in rule packs (`python_backend.json`, `go_backend.json`, `rust_systems.json`, `jvm_and_dotnet.json`, `ruby_rails.json`, `mobile_apps.json`, `containers_ci.json`) and broadened `stack_match` in `frontend_web`, `seo_geo`, `backend_api`, `security_backend`, and `database_migrations`.
   - Extended `discover_quality_commands()` (`pytest`/`mypy`, `go vet`/`go test`, `cargo check`/`test`, `ruby -c`/`rubocop`/`rspec`, `dart`/`flutter`, `gradlew`/`mvn`, `dotnet`) and `run_dependency_audit()` (`Cargo.lock`, `Gemfile.lock`, `requirements.txt` via `cargo-audit`/`bundle-audit`/`pip-audit`).
+- **Provider & Tracker Decoupling (GitLab + ClickUp Defaults; GitHub, Bitbucket & Standalone Mode):**
+  - Added [`scripts/pr_clients.py`](scripts/pr_clients.py) (`GitHubClient`, `BitbucketClient`, `build_pr_client()`) and `pr-inspect` / `pr-comment` / `pr-approve-merge` / `verify-merge` + `ship --channel auto|pr|tracker|both|none` (keeping `gitlab-*` and `clickup-*` as defaults/aliases).
+  - Added `resolve_review_artifacts_dir()` (`.cr/pr_<IID>/` fallback when no `tasks/<TASK_ID>/` exists), `extract_issue_id()` (ClickUp default with Jira/Linear/GitHub fallback), `scaffold_standalone_draft()`, and `cr.py draft` so reviews, probes, `findings.md`, and drafts work 100% without ClickUp or `task-sync-tool`.
 
 ## `v2.6.1` — `2026-12-16`
 

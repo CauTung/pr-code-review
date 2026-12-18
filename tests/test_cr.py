@@ -38,6 +38,7 @@ from clickup_bridge import (
     extract_design_and_preview_links,
     resolve_member_salutation,
     scaffold_changelog_draft,
+    scaffold_standalone_draft,
     validate_clickup_draft,
 )
 from context_radar import scan_context_radar
@@ -62,6 +63,7 @@ from env_paths import (
     resolve_default_gitlab_origin,
     resolve_forbidden_identity_terms,
     resolve_process_task_root,
+    resolve_review_artifacts_dir,
     resolve_review_chrome_profile_dir,
     resolve_review_settings,
     resolve_workspaces_roots,
@@ -83,10 +85,12 @@ from findings import (
     validate_findings,
 )
 from gitlab_cdp import GitLabClient, GitLabSafetyLockError, RawCDPSession, stop_review_chrome_daemon, validate_markdown_draft_file
+from pr_clients import BitbucketClient, GitHubClient, PRSafetyLockError, build_pr_client
 from repo_resolver import (
     detect_repo_stack,
     discover_project_context_files,
     extract_clickup_task_id,
+    extract_issue_id,
     normalize_git_remote,
     parse_pr_url,
 )
@@ -3057,6 +3061,219 @@ class TestMultiStackExpansion(unittest.TestCase):
             self.assertEqual(audit["top_advisories"][0]["module"], "openssl")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestProviderAndTrackerDecoupling(unittest.TestCase):
+    def test_defaults_are_gitlab_and_clickup_while_env_overrides_work(self):
+        with patch("env_paths.load_local_config", return_value={}), patch(
+            "env_paths.load_repo_review_policy", return_value={}
+        ):
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("CR_DEFAULT_PR_PROVIDER", None)
+                os.environ.pop("CR_DEFAULT_TRACKER", None)
+                os.environ.pop("CR_TRACKER_MAX_LINES", None)
+                cfg_def = resolve_review_settings()
+                self.assertEqual(cfg_def["default_pr_provider"], "gitlab")
+                self.assertEqual(cfg_def["default_tracker"], "clickup")
+                self.assertEqual(cfg_def["tracker_max_lines"], 15)
+
+            with patch.dict(
+                os.environ,
+                {
+                    "CR_DEFAULT_PR_PROVIDER": "github",
+                    "CR_DEFAULT_TRACKER": "none",
+                    "CR_TRACKER_MAX_LINES": "20",
+                },
+                clear=False,
+            ):
+                cfg_ov = resolve_review_settings()
+                self.assertEqual(cfg_ov["default_pr_provider"], "github")
+                self.assertEqual(cfg_ov["default_tracker"], "none")
+                self.assertEqual(cfg_ov["tracker_max_lines"], 20)
+                self.assertEqual(cfg_ov["clickup_max_lines"], 20)
+
+    def test_build_pr_client_routes_gitlab_github_bitbucket(self):
+        gl = build_pr_client("https://gitlab.example.com/group/app/-/merge_requests/10")
+        gh = build_pr_client("https://github.com/acme-org/web-app/pull/42")
+        bb = build_pr_client("https://bitbucket.org/team-x/api/pull-requests/9")
+        self.assertIsInstance(gl, GitLabClient)
+        self.assertIsInstance(gh, GitHubClient)
+        self.assertIsInstance(bb, BitbucketClient)
+
+    def test_github_and_bitbucket_clients_sha_lock_and_branch_preservation(self):
+        gh = build_pr_client("https://github.com/acme-org/web-app/pull/42")
+        assert isinstance(gh, GitHubClient)
+        gh.token = "gh-dummy-token"
+
+        def fake_gh_req(method: str, path: str, body=None):
+            if path.endswith("/pulls/42") and method == "GET":
+                return 200, {
+                    "number": 42,
+                    "title": "feat: add guard",
+                    "body": "Fixes #19",
+                    "state": "open",
+                    "merged": False,
+                    "head": {"ref": "feat/guard", "sha": "abc1234567890"},
+                    "base": {"ref": "main"},
+                    "user": {"login": "dev1"},
+                    "mergeable": True,
+                    "mergeable_state": "clean",
+                }
+            if "/issues/42/comments" in path and method == "GET":
+                return 200, []
+            if "/pulls/42/reviews" in path and method == "GET":
+                return 200, []
+            if "/issues/42/comments" in path and method == "POST":
+                return 201, {"id": 901, "html_url": "https://github.com/acme-org/web-app/pull/42#issuecomment-901"}
+            if "/pulls/42/reviews" in path and method == "POST":
+                return 200, {"id": 1}
+            if "/pulls/42/merge" in path and method == "PUT":
+                return 200, {"merged": True, "sha": "deadbeef99"}
+            if "/git/ref/heads/" in path and method == "GET":
+                return 200, {"ref": "refs/heads/feat/guard"}
+            raise AssertionError(f"Unexpected GH request: {method} {path}")
+
+        gh.request_api = fake_gh_req  # type: ignore[method-assign]
+        with self.assertRaises(PRSafetyLockError):
+            gh.approve_and_merge(expect_sha="wrongsha")
+        res_gh = gh.approve_and_merge(lgtm=True, expect_sha="abc1234", delete_source_branch=False)
+        self.assertEqual(res_gh["state"], "merged")
+        self.assertTrue(res_gh["source_branch_preserved"])
+        self.assertTrue(res_gh["source_branch_still_exists"])
+        self.assertEqual(res_gh["comment"]["id"], 901)
+
+        # Bitbucket client enforces close_source_branch=False and SHA lock
+        bb = build_pr_client("https://bitbucket.org/team-x/api/pull-requests/9")
+        assert isinstance(bb, BitbucketClient)
+        bb.token = "bb-dummy-token"
+        bb_calls = []
+
+        def fake_bb_req(method: str, path: str, body=None):
+            bb_calls.append((method, path, body))
+            if path.endswith("/pullrequests/9") and method == "GET":
+                return 200, {
+                    "id": 9,
+                    "title": "fix: timeout",
+                    "state": "OPEN",
+                    "source": {"branch": {"name": "fix/timeout"}, "commit": {"hash": "1122334455"}},
+                    "destination": {"branch": {"name": "main"}},
+                    "author": {"nickname": "dev2"},
+                    "close_source_branch": False,
+                }
+            if "/comments" in path and method == "GET":
+                return 200, {"values": []}
+            if "/approve" in path and method == "POST":
+                return 200, {}
+            if "/merge" in path and method == "POST":
+                return 200, {"state": "MERGED", "merge_commit": {"hash": "ffeedd00"}}
+            if "/refs/branches/" in path and method == "GET":
+                return 200, {"name": "fix/timeout"}
+            raise AssertionError(f"Unexpected BB request: {method} {path}")
+
+        bb.request_api = fake_bb_req  # type: ignore[method-assign]
+        res_bb = bb.approve_and_merge(expect_sha="1122334", delete_source_branch=False)
+        self.assertEqual(res_bb["state"], "merged")
+        self.assertTrue(res_bb["source_branch_preserved"])
+        merge_call = [c for c in bb_calls if c[1].endswith("/merge")][0]
+        self.assertEqual(merge_call[2], {"close_source_branch": False})
+
+    def test_standalone_cr_artifacts_drafts_blacklist_and_generic_issue_id(self):
+        # 1. Generic issue ID extraction keeps ClickUp priority and falls back cleanly
+        self.assertEqual(
+            extract_issue_id(["https://app.clickup.com/t/86eq9xyz1"], tracker="clickup"),
+            ("86eq9xyz1", "clickup"),
+        )
+        self.assertEqual(
+            extract_issue_id(["Implements PROJ-402 auth guard"], source_branch="feat/PROJ-402", tracker="clickup"),
+            ("PROJ-402", "issue"),
+        )
+        self.assertEqual(
+            extract_issue_id(["Closes #77"], tracker="clickup"),
+            ("#77", "issue"),
+        )
+        self.assertEqual(
+            extract_issue_id(["https://app.clickup.com/t/86eq9xyz1"], tracker="none"),
+            (None, None),
+        )
+
+        # 2. Standalone drafts & .cr/ artifacts work with ZERO ClickUp/task-sync
+        tmp_repo = Path(tempfile.mkdtemp(prefix="cr-standalone-"))
+        try:
+            subprocess.run(["git", "init", "-b", "main"], cwd=tmp_repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "qa.test@example.com"], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "config", "user.name", "QA Tester"], cwd=tmp_repo, check=True)
+            (tmp_repo / "README.md").write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=tmp_repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_repo, check=True, capture_output=True)
+
+            hyg = scan_hygiene_and_secrets(tmp_repo, "HEAD", "HEAD", [{"path": ".cr/pr_12/probe.json", "status": "A"}])
+            self.assertIn(".cr/pr_12/probe.json", hyg["blacklist_violations"])
+
+            with patch.dict(os.environ, {"CR_ARTIFACTS_DIR": ""}, clear=False), patch(
+                "env_paths.load_local_config", return_value={}
+            ):
+                art_dir = resolve_review_artifacts_dir(repo_dir=tmp_repo, iid=55)
+                self.assertEqual(art_dir, tmp_repo.resolve() / ".cr" / "pr_55")
+
+                f_path = scaffold_standalone_draft(
+                    kind="findings",
+                    repo_dir=tmp_repo,
+                    iid=55,
+                    round_num=1,
+                    short_sha="abc1234",
+                    overwrite=True,
+                )
+                self.assertTrue(f_path.is_file())
+                self.assertEqual(f_path.parent, art_dir / "changelog")
+
+                rev_path = scaffold_standalone_draft(
+                    kind="review",
+                    repo_dir=tmp_repo,
+                    iid=55,
+                    checks_summary="lint, pytest",
+                    overwrite=True,
+                )
+                self.assertTrue(rev_path.is_file())
+                self.assertIn("lint, pytest", rev_path.read_text(encoding="utf-8"))
+
+                # cr.py cmd_ship works for GitHub PR with --channel auto and no ClickUp
+                import cr as cr_cli
+
+                with patch("cr.build_pr_client", return_value=self._mock_gh_client()), patch(
+                    "cr.find_local_repo", return_value=tmp_repo
+                ):
+                    rc = cr_cli.main([
+                        "ship",
+                        "https://github.com/acme-org/web-app/pull/55",
+                        "--channel",
+                        "auto",
+                        "--lgtm",
+                        "--expect-sha",
+                        "abc1234",
+                    ])
+                    self.assertEqual(rc, 0)
+        finally:
+            shutil.rmtree(tmp_repo, ignore_errors=True)
+
+    def _mock_gh_client(self):
+        gh = build_pr_client("https://github.com/acme-org/web-app/pull/55")
+        assert isinstance(gh, GitHubClient)
+        gh.token = "gh-dummy-token"
+        gh.approve_and_merge = lambda **kw: {  # type: ignore[method-assign]
+            "mr_url": "https://github.com/acme-org/web-app/pull/55",
+            "iid": 55,
+            "source_branch": "feat/x",
+            "target_branch": "main",
+            "reviewed_head_sha": "abc1234",
+            "state": "merged",
+            "merge_commit_sha": "def5678",
+            "approved": True,
+            "source_branch_flag_unchecked": True,
+            "source_branch_preserved": True,
+            "source_branch_still_exists": True,
+            "comment": {"deduplicated": False, "note_url": "https://github.com/acme-org/web-app/pull/55#issuecomment-1"},
+        }
+        return gh
 
 
 if __name__ == "__main__":

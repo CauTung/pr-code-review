@@ -19,6 +19,7 @@ Thumbs.db
 .idea/
 
 # Internal agent / workspace artifacts
+.cr/
 .gemini/
 .ai/
 tasks/

@@ -53,6 +53,7 @@ from repo_resolver import detect_repo_stack
 
 BLACKLIST_PREFIXES = (
     "tasks/",
+    ".cr/",
     ".gemini/",
     ".ai/",
     ".claude/",
@@ -343,6 +344,16 @@ def fetch_mr_refs(
             )
             if res.returncode == 0:
                 resolved_head_ref = ref_target
+        else:
+            resolved_head_ref = ref_target
+    elif iid and provider == "bitbucket":
+        ref_target = f"refs/remotes/{remote}/pr-{iid}"
+        if not skip_fetch or run_cmd(["git", "rev-parse", "--verify", ref_target], cwd=repo_dir, timeout=5).returncode != 0:
+            for bb_refspec in (f"pull-requests/{iid}/from:{ref_target}", f"refs/pull-requests/{iid}/from:{ref_target}"):
+                res = run_cmd(["git", "fetch", remote, bb_refspec], cwd=repo_dir, timeout=60)
+                if res.returncode == 0:
+                    resolved_head_ref = ref_target
+                    break
         else:
             resolved_head_ref = ref_target
 

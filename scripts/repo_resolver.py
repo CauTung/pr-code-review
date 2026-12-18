@@ -257,6 +257,60 @@ def extract_clickup_task_id(
     return None
 
 
+_GENERIC_ISSUE_NOISE = {
+    "UTF-8", "UTF-16", "SHA-1", "SHA-256", "SHA-512", "HTTP-1", "HTTP-2", "HTTP-3",
+    "TLS-1", "ES-2020", "ES-2022", "ES-2024", "OS-2", "WCAG-2", "PR-1", "MR-1", "V-1",
+}
+_JIRA_LINEAR_RE = re.compile(r"\b([A-Z][A-Z0-9]{1,9}-\d{1,6})\b")
+_GH_ISSUE_REF_RE = re.compile(r"(?:fixes|closes|resolves|refs?|issue)\s+#(\d{1,6})\b", re.IGNORECASE)
+
+
+def extract_issue_id(
+    texts: List[str],
+    source_branch: str = "",
+    commit_subjects: Optional[List[str]] = None,
+    known_tasks_roots: Optional[List[Path]] = None,
+    tracker: str = "clickup",
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Resolve an issue/task identifier across trackers (`clickup` default, plus `jira`/`linear`/`github`/`none`).
+    Returns `(issue_id, tracker_kind)`.
+    """
+    mode = (tracker or "clickup").strip().lower()
+    if mode in ("none", "off", "disabled"):
+        return (None, None)
+
+    if mode in ("clickup", "auto"):
+        cu_id = extract_clickup_task_id(
+            texts=texts,
+            source_branch=source_branch,
+            commit_subjects=commit_subjects,
+            known_tasks_roots=known_tasks_roots,
+        )
+        if cu_id:
+            return (cu_id, "clickup")
+
+    if mode == "clickup":
+        # Still detect explicit Jira/Linear keys only as secondary hint if ClickUp is absent?
+        # Keep strict clickup behavior unless mode allows generic trackers or key is explicit.
+        pass
+
+    all_blobs = [t for t in (texts or []) if t]
+    commits = [c for c in (commit_subjects or []) if c]
+    for blob in all_blobs + commits + ([source_branch] if source_branch else []):
+        for m in _JIRA_LINEAR_RE.finditer(blob):
+            key = m.group(1)
+            if key.upper() not in _GENERIC_ISSUE_NOISE:
+                return (key, "jira" if mode == "jira" else ("linear" if mode == "linear" else "issue"))
+
+    for blob in all_blobs + commits:
+        m_gh = _GH_ISSUE_REF_RE.search(blob)
+        if m_gh:
+            return (f"#{m_gh.group(1)}", "issue")
+
+    return (None, None)
+
+
 def _looks_like_clickup_id(token: str) -> bool:
     t = (token or "").strip().lower()
     if len(t) < 7 or len(t) > 12:

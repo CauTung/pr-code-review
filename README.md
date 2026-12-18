@@ -25,12 +25,16 @@ Portable, stack-agnostic Senior Tech Lead PR/MR code review & merge skill powere
 ## Machine Config & Auth (1-Time Setup)
 
 1. *(Optional)* Copy `config/local.example.json` to gitignored `config/local.json` (or set `CR_WORKSPACES_ROOTS` / `CR_WORKSPACES_ROOT`, `TASK_SYNC_ROOT`, `CR_CREDENTIALS_DIR`, `CR_BROWSER_PROFILE_DIR`, `CR_DEFAULT_GITLAB_URL` / `CR_GITLAB_URL`), and optionally add `.cr.json` or `tasks/review-policy.json` in a repository/workspace for strict security profiles and targeted gates. Dedicated CDP Chrome profiles default to `~/.gemini/browser-profiles/pr-code-review` (or `~/.config/pr-code-review/browser-profile` when running under Claude/Codex without `~/.gemini`).
-2. Authenticate GitLab once via Chrome sync or dedicated Chromium profile:
-   ```bash
-   python3 scripts/cr.py gitlab-sync-chrome
-   python3 scripts/cr.py gitlab-login --url https://gitlab.com
-   ```
-   *(Note: `gitlab-sync-chrome` works best on Linux; on Windows App-Bound Encryption or macOS Keychain-encrypted profiles, prefer `gitlab-login` or `GITLAB_TOKEN`.)*
+2. Authenticate your PR provider once (GitLab + ClickUp are defaults; GitHub, Bitbucket, and standalone/no-tracker mode work out of the box):
+   - **GitLab *(Default)***:
+     ```bash
+     python3 scripts/cr.py gitlab-sync-chrome
+     python3 scripts/cr.py gitlab-login --url https://gitlab.com
+     ```
+     *(Or set `GITLAB_TOKEN` / `<credentials_dir>/gitlab/*`. `gitlab-sync-chrome` works best on Linux; on Windows/macOS prefer `gitlab-login` or `GITLAB_TOKEN`.)*
+   - **GitHub**: Authenticate `gh auth login` or set `GITHUB_TOKEN` / `GH_TOKEN` / `<credentials_dir>/github/*`.
+   - **Bitbucket**: Set `BITBUCKET_TOKEN` (or `BITBUCKET_USERNAME` + `BITBUCKET_APP_PASSWORD`) or `<credentials_dir>/bitbucket/*`.
+   - **No ClickUp / Standalone Tracker**: When no `tasks/<TASK_ID>/` folder exists (or `default_tracker: "none"`), findings, drafts, and `.probes/` are automatically stored in gitignored `.cr/pr_<IID>/` (override via `CR_ARTIFACTS_DIR` or `artifacts_dir`).
 
 Inline suppression: append `// cr-ignore` or `# cr-ignore` (also honors `pt-ignore`, `nosec`, `noqa`) to waive an intentional non-security line rule; prompt-injection and Bidi Trojan Source checks never honor suppress tokens.
 
@@ -43,11 +47,11 @@ python3 scripts/cr.py review <MR_OR_PR_URL> [--since-sha PREV_SHA] [--static-onl
 # Token-budgeted diff (full MR or incremental round-N delta)
 python3 scripts/cr.py diff <MR_OR_PR_URL> [--since-sha PREV_SHA] [--no-fetch]
 
-# Post-approval merge (preserves source branch by default) + optional GitLab/ClickUp update
-python3 scripts/cr.py ship <MR_URL> --channel <auto|gitlab|clickup|both|none> [--findings FILE] --expect-sha <SHA> [--dry-run]
+# Post-approval merge (preserves source branch by default) + optional PR/Tracker update
+python3 scripts/cr.py ship <PR_OR_MR_URL> --channel <auto|pr|tracker|gitlab|clickup|both|none> [--findings FILE] --expect-sha <SHA> [--dry-run]
 
 # Verify delegated/dev-executed merge SHA and source branch preservation
-python3 scripts/cr.py verify-merge <MR_URL> --expect-sha <SHA>
+python3 scripts/cr.py verify-merge <PR_OR_MR_URL> --expect-sha <SHA>
 ```
 
 ## Repository Structure
@@ -60,7 +64,7 @@ python3 scripts/cr.py verify-merge <MR_URL> --expect-sha <SHA>
 - [`config/local.example.json`](config/local.example.json) — Template for optional local overrides (`config/local.json`)
 - `references/` — [`platform_lenses.md`](references/platform_lenses.md), [`review_checklist.md`](references/review_checklist.md), [`comment_templates.md`](references/comment_templates.md)
 - `resources/` — [`README.md`](resources/README.md), `rule_packs/*.json`, `templates/*.md`, `data/adversarial_probes.json`
-- `scripts/` — `cr.py`, `findings.py`, `env_paths.py`, `repo_resolver.py`, `context_radar.py`, `diff_risk_audit.py`, `worktree_verify.py`, `gitlab_cdp.py`, `clickup_bridge.py`
+- `scripts/` — `cr.py`, `findings.py`, `env_paths.py`, `repo_resolver.py`, `context_radar.py`, `diff_risk_audit.py`, `worktree_verify.py`, `gitlab_cdp.py`, `pr_clients.py`, `clickup_bridge.py`
 - `tests/` — [`test_cr.py`](tests/test_cr.py) unit & integration suite
 
 ## Run Unit Tests

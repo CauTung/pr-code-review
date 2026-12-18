@@ -55,25 +55,24 @@ $CR review <MR_OR_PR_URL> [URL2 ...] [--repo DIR] [--task ID] [--since-sha PREV_
 $CR diff <MR_OR_PR_URL_OR_REF> [--since-sha PREV_SHA] [--max-lines 300] [--files path1 ...] [--no-fetch]
 $CR audit [--repo DIR] [--critical-paths] [--paths p1 ...] [--run-gates] [--dep-audit] [--task ID] [--json]
 
-# 2. GitLab Actions
+# 2. PR / MR Actions (GitLab default; supports GitHub & Bitbucket too)
 $CR gitlab-sync-chrome | $CR gitlab-login [--url https://...]
-$CR gitlab-inspect <MR_URL>
-$CR gitlab-comment <MR_URL> <--file FILE | --comment-text "..."> [--findings FILE] [--dry-run]
-$CR gitlab-approve-merge <MR_URL> [--file FILE | --lgtm | --comment-text "..."] --expect-sha <SHA>
-$CR verify-merge <MR_URL> --expect-sha <SHA> [--allow-deleted-source-branch] [--json]
+$CR pr-inspect <PR_OR_MR_URL>          # alias: gitlab-inspect
+$CR pr-comment <PR_OR_MR_URL> <--file FILE | --comment-text "..."> [--findings FILE] [--dry-run]  # alias: gitlab-comment
+$CR pr-approve-merge <PR_OR_MR_URL> [--file FILE | --lgtm | --comment-text "..."] --expect-sha <SHA>  # alias: gitlab-approve-merge
+$CR verify-merge <PR_OR_MR_URL> --expect-sha <SHA> [--allow-deleted-source-branch] [--json]
 
-# 3. ClickUp & Ship
-$CR clickup-status <TASK_ID> [--no-sync]
-$CR clickup-draft <TASK_ID> --kind <findings|review|review-status|re-review|approved|merged|pm-et> --iid <IID> [--round N] --mr-url <URL> --source <SRC> --target <TGT> --sha <SHA> [--findings FILE] [--note-url URL]
-$CR clickup-post <TASK_ID> --file FILE [--status "..."] [--findings FILE] [--attach FILES] [--dry-run]
-$CR ship <MR_URL> --channel <auto|gitlab|clickup|both|none> [--gitlab-file FILE | --lgtm | --gitlab-comment-text "..."] [--task ID --clickup-file FILE --status "internal reviewed/merged"] [--findings FILE] --expect-sha <SHA> [--dry-run]
+# 3. Drafts, Tracker (ClickUp default, optional) & Ship
+$CR draft --kind <findings|review|re-review|approved> [--task ID] [--iid <IID>] [--round N] [--findings FILE]  # standalone .cr/ or tasks/
+$CR clickup-status <TASK_ID> [--no-sync] | $CR clickup-post <TASK_ID> --file FILE [--status "..."] [--findings FILE] [--attach FILES] [--dry-run]
+$CR ship <PR_OR_MR_URL> --channel <auto|pr|tracker|gitlab|clickup|both|none> [--pr-file FILE | --lgtm | --pr-comment-text "..."] [--task ID --tracker-file FILE --status "..."] [--findings FILE] --expect-sha <SHA> [--dry-run]
 ```
 
 ## Streamlined 5-Step Workflow
 
 1. **AC Alignment, Context & Machine Verify**:
    - **Problem Alignment First**: Read repo-local + workspace-parent `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` / `tasks/CONSTRAINTS.md` / `tasks/review-policy.json` (`.cr.json`), `<task_dir>/00_clickup_ticket.md` (when present), and matching stack lens(es) in [`platform_lenses.md`](references/platform_lenses.md) (applying `config/local.json` overrides). Verify first that the PR solves the ticket's Acceptance Criteria — if the approach misunderstands the requirement, stop line-by-line review and align on direction immediately.
-   - **Diff & Tier Confirmation**: Use `$CR review <URL> [URL2 ...]` and `$CR diff <URL> --no-fetch` instead of manual git/browser loops (fall back to `gitlab-login` or interactive browser login only if `AUTH_REQUIRED` persists after `gitlab-sync-chrome`), then re-confirm the risk tier from actual changed code.
+   - **Diff & Tier Confirmation**: Use `$CR review <URL> [URL2 ...]` and `$CR diff <URL> --no-fetch` instead of manual git/browser loops (for GitLab, fall back to `gitlab-login` or interactive browser login only if `AUTH_REQUIRED` persists after `gitlab-sync-chrome`), then re-confirm the risk tier from actual changed code.
    - **Full-Read, Size & Criticality Gates**:
      - For `MEDIUM` / `CRITICAL`, inspect full modified files (`<=800` lines via parallel file reads; for `>800`-line files use outline/symbol search + ranged reads around hunks/callers) and `origin/<target>` siblings alongside `$CR diff` (never judge isolated `+/-` hunks alone).
      - **Context & Cache Hygiene**: one PR per session and fresh session (or compact/reset) for re-reviews after `>5m` idle (rehydrate from `mr<IID>_r<N>.findings.md` + `--since-sha` instead of reviving a bloated session); avoid mid-session model/mode switches (cache reset); never read skill script sources (`scripts/*.py` — use `$CR <cmd> -h`) or re-read unchanged files; cap raw git output (`--stat`, `$CR diff --max-lines`, path-scoped `git show`).
@@ -82,7 +81,7 @@ $CR ship <MR_URL> --channel <auto|gitlab|clickup|both|none> [--gitlab-file FILE 
    - **Evidence & Probes**: For DB/migration/API changes, run targeted tests against the **local test DB only** (`DATABASE_URL_TEST`) and check `origin/<target>` for pre-existing failures. Cite the verification method (test name, runtime parser/sanitizer probe, or full file read) for every "OK/verified" claim, execute `Adversarial Probes` and the **CRITICAL Security Walkthrough** in [`review_checklist.md`](references/review_checklist.md) (record concrete inputs/outcomes in `Security Probes:`), and audit removed controls, tests, and dependencies.
 
 2. **Findings, Trade-Offs & Channel Drafts**:
-   - **`LOW` Fast-Track**: When confirmed `LOW` after diff inspection and quality gates pass, skip `mr<IID>_r<N>.findings.md` and 3-bucket `Verification` overhead — draft a concise GitLab comment and/or ClickUp draft directly (retaining the `Runtime:` line if `UI Affecting: YES`), validate via plain `--dry-run` (no `--findings`), and pause at Hard-Gate #1.
+   - **`LOW` Fast-Track**: When confirmed `LOW` after diff inspection and quality gates pass, skip `mr<IID>_r<N>.findings.md` and 3-bucket `Verification` overhead — draft a concise PR comment and/or optional tracker draft directly (retaining the `Runtime:` line if `UI Affecting: YES`), validate via plain `--dry-run` (no `--findings`), and pause at Hard-Gate #1.
    - **`MEDIUM` / `CRITICAL` SSOT**: On architectural/spec forks, compare Option A vs Option B with measurable impact and mark **`(Recommended)`** first. Record findings in canonical `mr<IID>_r<N>.findings.md` (`F1..Fn`, 3-bucket `## Verification` block) and render optional channel drafts per [`comment_templates.md`](references/comment_templates.md) and **Project & Channel Ops** below, then pause at Hard-Gate #1.
 
 3. **Re-Review (`"dev đã sửa, check lại"`)**:
@@ -93,9 +92,9 @@ $CR ship <MR_URL> --channel <auto|gitlab|clickup|both|none> [--gitlab-file FILE 
    - `APPROVED` is blocked while any `Must Fix` is open, any `Should Fix` lacks `waived`/`deferred`, or any prior `Not run` gate lacks an explicit waiver; any `deferred` item switches the verdict to `APPROVED WITH FOLLOW-UPS`.
 
 4. **Ship or Delegated Merge Verify**:
-   - For `MEDIUM` / `CRITICAL`: post comments (`$CR gitlab-comment`) or execute `$CR ship --channel ... --findings ... --expect-sha <VERIFIED_SHA>` only after explicit approval (Hard-Gate #1), per Hard-Gate #2, confirming `state: merged` and source branch preservation.
-   - For `LOW` Fast-Track (no `findings.md`): only after explicit approval (Hard-Gate #1) and with `--expect-sha` (Hard-Gate #2), never pass `--findings` — use `$CR ship ... --lgtm` or `--gitlab-comment-text "..."` (plus optional `--clickup-file`); for standalone calls use `$CR gitlab-comment --comment-text "..."` or `$CR gitlab-approve-merge --lgtm | --comment-text "..."`.
-   - If merging was delegated to the dev, run `$CR verify-merge <MR_URL> --expect-sha <VERIFIED_SHA>` before posting final ClickUp status.
+   - For `MEDIUM` / `CRITICAL`: post comments (`$CR pr-comment` / `gitlab-comment`) or execute `$CR ship --channel ... --findings ... --expect-sha <VERIFIED_SHA>` only after explicit approval (Hard-Gate #1), per Hard-Gate #2, confirming `state: merged` and source branch preservation.
+   - For `LOW` Fast-Track (no `findings.md`): only after explicit approval (Hard-Gate #1) and with `--expect-sha` (Hard-Gate #2), never pass `--findings` — use `$CR ship ... --lgtm` or `--pr-comment-text "..."` (plus optional `--tracker-file`); for standalone calls use `$CR pr-comment --comment-text "..."` or `$CR pr-approve-merge --lgtm | --comment-text "..."`.
+   - If merging was delegated to the dev, run `$CR verify-merge <PR_OR_MR_URL> --expect-sha <VERIFIED_SHA>` before posting final tracker status.
 
 5. **Recurring-Pattern Loop**:
    - When `$CR review` surfaces `Recurring Cat` (`>= recurring_threshold` MRs in `recurring_window_days`), draft 1 concise rule for `tasks/CONSTRAINTS.md` or the project's pre-PR checklist (tagging automatable gaps `guardrail-gap`) and wait for approval per Hard-Gate #1.

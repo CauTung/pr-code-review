@@ -294,6 +294,9 @@ DEFAULT_CRITICAL_PATH_PATTERNS: List[str] = [
 
 REVIEW_SETTING_DEFAULTS: Dict[str, object] = {
     "comment_language": "",
+    "default_pr_provider": "gitlab",
+    "default_tracker": "clickup",
+    "tracker_max_lines": 15,
     "clickup_max_lines": 15,
     "must_fix_soft_cap": 5,
     "recurring_window_days": 14,
@@ -377,12 +380,28 @@ def resolve_review_settings(repo_dir: Optional[Path] = None) -> Dict[str, object
         for k, v in REVIEW_SETTING_DEFAULTS.items()
     }
     cfg = load_local_config()
+    for top_key, setting_key in (
+        ("default_pr_provider", "default_pr_provider"),
+        ("default_tracker", "default_tracker"),
+    ):
+        top_val = str(cfg.get(top_key) or "").strip().lower()
+        if top_val:
+            out[setting_key] = top_val
+
     local_review = cfg.get("review") if isinstance(cfg.get("review"), dict) else {}
     repo_review = load_repo_review_policy(repo_dir)
 
     for source_cfg in (local_review, repo_review):
         if not isinstance(source_cfg, dict):
             continue
+        if "tracker_max_lines" in source_cfg and "clickup_max_lines" not in source_cfg:
+            val_tl = source_cfg.get("tracker_max_lines")
+            if isinstance(val_tl, (int, float)) and not isinstance(val_tl, bool):
+                out["clickup_max_lines"] = int(val_tl)
+        elif "clickup_max_lines" in source_cfg and "tracker_max_lines" not in source_cfg:
+            val_cl = source_cfg.get("clickup_max_lines")
+            if isinstance(val_cl, (int, float)) and not isinstance(val_cl, bool):
+                out["tracker_max_lines"] = int(val_cl)
         for key, default in REVIEW_SETTING_DEFAULTS.items():
             if key not in source_cfg:
                 continue
@@ -446,6 +465,9 @@ def resolve_review_settings(repo_dir: Optional[Path] = None) -> Dict[str, object
 
     for env_key, key in (
         ("CR_COMMENT_LANGUAGE", "comment_language"),
+        ("CR_DEFAULT_PR_PROVIDER", "default_pr_provider"),
+        ("CR_DEFAULT_TRACKER", "default_tracker"),
+        ("CR_TRACKER_MAX_LINES", "tracker_max_lines"),
         ("CR_CLICKUP_MAX_LINES", "clickup_max_lines"),
         ("CR_MUST_FIX_SOFT_CAP", "must_fix_soft_cap"),
         ("CR_EXECUTION_TRUST_MODE", "execution_trust_mode"),
@@ -459,9 +481,38 @@ def resolve_review_settings(repo_dir: Optional[Path] = None) -> Dict[str, object
         elif isinstance(REVIEW_SETTING_DEFAULTS[key], int):
             if raw.isdigit():
                 out[key] = int(raw)
+                if key == "tracker_max_lines":
+                    out["clickup_max_lines"] = int(raw)
+                elif key == "clickup_max_lines":
+                    out["tracker_max_lines"] = int(raw)
         else:
-            out[key] = raw
+            out[key] = raw.lower() if key in ("default_pr_provider", "default_tracker") else raw
     return out
+
+
+def resolve_review_artifacts_dir(
+    repo_dir: Optional[Path] = None,
+    iid: Optional[int] = None,
+    task_dir: Optional[Path] = None,
+) -> Path:
+    """
+    Resolve local storage root for review artifacts (`changelog/`, `.probes/`).
+    Uses `<task_dir>/evidence` when a tracker task folder exists; otherwise falls back to
+    `CR_ARTIFACTS_DIR`, `config/local.json -> artifacts_dir`, or `<repo_dir>/.cr/<pr_IID|repo>`.
+    """
+    if task_dir and Path(task_dir).is_dir():
+        return Path(task_dir) / "evidence"
+
+    base: Optional[Path] = _expand(os.environ.get("CR_ARTIFACTS_DIR", ""))
+    if not base:
+        cfg = load_local_config()
+        base = _expand(str(cfg.get("artifacts_dir") or ""))
+    if not base:
+        anchor = Path(repo_dir).resolve() if repo_dir else Path.cwd().resolve()
+        base = anchor / ".cr"
+
+    sub = f"pr_{iid}" if iid else "repo"
+    return base / sub
 
 
 def resolve_default_gitlab_origin(repo_dir: Optional[Path] = None) -> Optional[str]:
