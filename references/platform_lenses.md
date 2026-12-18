@@ -1,6 +1,6 @@
 # Universal Platform-Native & Existing-Codebase Lenses (`references/platform_lenses.md`)
 
-Always apply **Section 0** regardless of tech stack (works for any platform — current or future: Mobile, Odoo, WooCommerce, SFCC, Go/Rust, IaC, Browser Extensions, AI pipelines, etc.). Only read a **Common Stack Quick-Ref (Sections 1–5)** if it matches `Detected Stack:` from `cr.py`.
+Always apply **Section 0** regardless of tech stack (works for any platform — current or future: Mobile, Odoo, WooCommerce, SFCC, Go/Rust, JVM/.NET, Ruby, IaC, Containers/CI, AI pipelines, etc.). Only read a **Common Stack Quick-Ref (Sections 1–8)** if it matches `Detected Stack:` from `cr.py`.
 
 ---
 
@@ -45,6 +45,17 @@ Always apply **Section 0** regardless of tech stack (works for any platform — 
 ### 5. Backend APIs / Laravel / Python / Databases
 - **Queries, Migrations & Boundaries**: Eager-load relations against N+1, index new filter/sort columns, paginate lists, push slow external I/O to queues, use expand-and-contract zero-downtime migrations, centralize AuthZ in framework Policies/Middleware, wrap multi-step writes in transactions, and require idempotency keys on retries/webhooks.
 - **Transaction Boundaries & Lock Ordering**: Keep shared counter, telemetry, or external-usage writes outside business transactions (record after commit/rollback) to prevent `40P01` deadlocks, hot-row serialization, lost usage counts on rollback, and Postgres `25P02` aborted-transaction traps (where `try/catch` without `SAVEPOINT` cannot rescue subsequent queries).
+
+### 6. Go / Rust / JVM / .NET / Ruby Systems & APIs
+- **Timeouts, Panics & Thread/Executor Safety**: Configure explicit `http.Client`/`http.Server`/`RestTemplate` timeouts, propagate `context.Context` cancellation in Go goroutines, avoid `.unwrap()`/`expect()` or blocking `std::fs`/`sleep` inside Rust async executors, and eliminate C# `async void` or `.Result`/`.Wait()` sync-over-async deadlocks.
+- **Input & Deserialization Hygiene**: Never interpolate variables into SQL (`fmt.Sprintf`, `FromSqlRaw`, `where("... #{}")`), avoid unsafe binary/YAML deserialization (`ObjectInputStream`, `BinaryFormatter`, `YAML.load`, `pickle`), and enforce explicit Strong Parameters / DTO allowlists.
+
+### 7. Mobile Apps (Flutter / React Native / iOS / Android)
+- **Transport, Storage & WebView Safety**: Store tokens/sessions only in OS Keychain/Keystore (`SecureStore`, `flutter_secure_storage`, `EncryptedSharedPreferences`), enforce HTTPS (no broad `usesCleartextTraffic` / `NSAllowsArbitraryLoads`), and restrict WebView JS/file access on untrusted URLs.
+- **Lifecycle & Main-Thread Jank**: Dispose controllers/listeners/streams cleanly (`StreamSubscription`, `TextEditingController`, `useEffect` cleanup) and keep heavy image/JSON decoding off the UI thread.
+
+### 8. Containers, Kubernetes & CI/CD
+- **Least Privilege & Reproducibility**: Pin immutable container image tags/digests (no `:latest`), run as non-root `USER`, avoid `privileged: true` and `curl | sh`, and never interpolate untrusted `github.event.*` fields directly inside workflow `run:` scripts.
 
 ---
 

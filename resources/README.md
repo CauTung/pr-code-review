@@ -9,8 +9,15 @@ resources/
 │   ├── frontend_web.json
 │   ├── php_cms.json
 │   ├── backend_api.json
+│   ├── python_backend.json
+│   ├── go_backend.json
+│   ├── rust_systems.json
+│   ├── jvm_and_dotnet.json
+│   ├── ruby_rails.json
+│   ├── mobile_apps.json
 │   ├── security_backend.json
 │   ├── iac_and_edge.json
+│   ├── containers_ci.json
 │   ├── database_migrations.json
 │   └── seo_geo.json
 ├── templates/                # SSOT draft templates loaded by findings.py & clickup_bridge.py

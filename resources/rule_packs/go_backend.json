@@ -1,0 +1,43 @@
+{
+  "name": "go_backend",
+  "description": "Go SQL injection, HTTP client/server timeouts, unsafe pointers, HTML escaping, and crypto RNG rules",
+  "stack_match": ["Go"],
+  "generated_artifact_patterns": [],
+  "rules": [
+    {
+      "id": "GO_SQL_STRING_CONCAT",
+      "path_glob": ["*.go"],
+      "pattern": "\\.(?:Query|QueryRow|Exec)(?:Context)?\\s*\\([^)\\n]*(?:\\+|fmt\\.Sprintf\\s*\\()",
+      "message": "SQL query built via string concatenation or `fmt.Sprintf`; use parameterized placeholders (`$1` / `?`).",
+      "severity": "CRITICAL"
+    },
+    {
+      "id": "GO_HTTP_DEFAULT_NO_TIMEOUT",
+      "path_glob": ["*.go"],
+      "pattern": "\\bhttp\\.(?:Get|Post|PostForm|Head|ListenAndServe|ListenAndServeTLS)\\s*\\(",
+      "message": "`http.Get`/`ListenAndServe` uses default HTTP client/server with no timeouts; configure explicit `http.Client{Timeout}` and `http.Server{ReadHeaderTimeout}`.",
+      "severity": "WARN"
+    },
+    {
+      "id": "GO_WEAK_RAND",
+      "path_glob": ["*auth*", "*token*", "*secret*", "*crypto*", "*session*"],
+      "pattern": "\"math/rand(?:/v2)?\"",
+      "message": "`math/rand` imported in security-sensitive package; use `crypto/rand` for tokens, secrets, and session IDs.",
+      "severity": "WARN"
+    },
+    {
+      "id": "GO_UNSAFE_POINTER",
+      "path_glob": ["*.go"],
+      "pattern": "\\bunsafe\\.Pointer\\b",
+      "message": "`unsafe.Pointer` bypasses Go type/memory safety; verify alignment, lifetime, and bounds invariants.",
+      "severity": "WARN"
+    },
+    {
+      "id": "GO_TEMPLATE_RAW_CAST",
+      "path_glob": ["*.go"],
+      "pattern": "\\btemplate\\.(?:HTML|HTMLAttr|JS|URL)\\s*\\(",
+      "message": "Explicit `template.HTML`/`JS`/`URL` bypasses `html/template` auto-escaping; verify input is sanitized or trusted.",
+      "severity": "WARN"
+    }
+  ]
+}

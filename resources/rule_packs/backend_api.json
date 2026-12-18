@@ -1,7 +1,16 @@
 {
   "name": "backend_api",
   "description": "Generic Backend API transaction-boundary, outbound HTTP timeout, and unbounded ORM query warnings",
-  "stack_match": ["Backend API (Node/TypeScript)", "Laravel / PHP", "Python", "Go"],
+  "stack_match": [
+    "Backend API (Node/TypeScript)",
+    "Laravel / PHP",
+    "Python",
+    "Go",
+    "Rust",
+    "Java / Kotlin",
+    ".NET / C#",
+    "Ruby / Rails"
+  ],
   "generated_artifact_patterns": [],
   "rules": [
     {

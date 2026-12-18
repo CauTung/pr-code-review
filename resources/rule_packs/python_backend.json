@@ -1,0 +1,43 @@
+{
+  "name": "python_backend",
+  "description": "Python / Django / FastAPI / Flask execution safety, deserialization, shell, and SQL rules",
+  "stack_match": ["Python"],
+  "generated_artifact_patterns": [],
+  "rules": [
+    {
+      "id": "PY_UNSAFE_EVAL_OR_EXEC",
+      "path_glob": ["*.py"],
+      "pattern": "(?<!\\.)\\b(?:eval|exec)\\s*\\(",
+      "message": "Dynamic `eval()`/`exec()` call; avoid executing untrusted input and prefer `ast.literal_eval()` or explicit dispatch.",
+      "severity": "WARN"
+    },
+    {
+      "id": "PY_UNSAFE_DESERIALIZATION",
+      "path_glob": ["*.py"],
+      "pattern": "(?:\\b(?:pickle|cPickle|marshal)\\.loads?\\s*\\(|\\byaml\\.load\\s*\\((?![^)]*Loader\\s*=\\s*(?:yaml\\.)?(?:SafeLoader|CSafeLoader)))",
+      "message": "Unsafe deserialization (`pickle`/`marshal` or `yaml.load` without `SafeLoader`) can allow arbitrary code execution.",
+      "severity": "CRITICAL"
+    },
+    {
+      "id": "PY_SUBPROCESS_SHELL_TRUE",
+      "path_glob": ["*.py"],
+      "pattern": "\\bsubprocess\\.(?:run|Popen|call|check_call|check_output)\\s*\\([^#\\n]*\\bshell\\s*=\\s*True\\b",
+      "message": "`subprocess` invoked with `shell=True`; pass an argument list with `shell=False` to prevent command injection.",
+      "severity": "CRITICAL"
+    },
+    {
+      "id": "PY_DJANGO_RAW_SQL_OR_MARK_SAFE",
+      "path_glob": ["*.py"],
+      "pattern": "(?:\\.raw\\s*\\([^#\\n]*(?:f['\"]|%s|\\.format\\s*\\(|\\+)|\\.extra\\s*\\(|\\bmark_safe\\s*\\()",
+      "message": "Django `.raw()` with string formatting, `.extra()`, or `mark_safe()` detected; use parameterized queries and `format_html()`.",
+      "severity": "WARN"
+    },
+    {
+      "id": "PY_DJANGO_DEBUG_OR_WILDCARD_HOSTS",
+      "path_glob": ["*.py"],
+      "pattern": "^\\s*(?:DEBUG\\s*=\\s*True|ALLOWED_HOSTS\\s*=\\s*\\[\\s*['\"]\\*['\"]\\s*\\])",
+      "message": "`DEBUG = True` or `ALLOWED_HOSTS = ['*']` detected; ensure production settings keep `DEBUG = False` and explicit host allowlists.",
+      "severity": "CRITICAL"
+    }
+  ]
+}

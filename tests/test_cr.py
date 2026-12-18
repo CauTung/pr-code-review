@@ -2908,5 +2908,156 @@ class TestMultiAgentPortability(unittest.TestCase):
             self.assertEqual(markers, ["[sync_exempt]", "[external_tracker]", "mirror-only"])
 
 
+class TestMultiStackExpansion(unittest.TestCase):
+    def test_detect_repo_stack_and_rule_packs_for_expanded_ecosystems(self):
+        tmp = Path(tempfile.mkdtemp(prefix="cr-multistack-"))
+        try:
+            # Rust + Containers/CI
+            rust_dir = tmp / "rust-svc"
+            (rust_dir / ".github" / "workflows").mkdir(parents=True)
+            (rust_dir / "Cargo.toml").write_text("[package]\nname = \"svc\"\n", encoding="utf-8")
+            (rust_dir / "Dockerfile").write_text("FROM alpine:latest\n", encoding="utf-8")
+            rust_stacks = detect_repo_stack(rust_dir)
+            self.assertIn("Rust", rust_stacks)
+            self.assertIn("Containers / CI", rust_stacks)
+            loaded_rust = load_builtin_rule_packs(rust_stacks, "auto")["loaded_packs"]
+            self.assertTrue({"rust_systems", "containers_ci", "security_backend", "backend_api"}.issubset(set(loaded_rust)))
+
+            # Go, Java/Kotlin, .NET/C#, Ruby/Rails, Flutter, React Native, SvelteKit
+            go_dir = tmp / "go-svc"
+            go_dir.mkdir()
+            (go_dir / "go.mod").write_text("module example.com/svc\n", encoding="utf-8")
+            self.assertEqual(detect_repo_stack(go_dir), ["Go"])
+
+            jvm_dir = tmp / "jvm-svc"
+            jvm_dir.mkdir()
+            (jvm_dir / "pom.xml").write_text("<project/>", encoding="utf-8")
+            self.assertEqual(detect_repo_stack(jvm_dir), ["Java / Kotlin"])
+
+            dotnet_dir = tmp / "dotnet-svc"
+            dotnet_dir.mkdir()
+            (dotnet_dir / "App.csproj").write_text("<Project/>", encoding="utf-8")
+            self.assertEqual(detect_repo_stack(dotnet_dir), [".NET / C#"])
+
+            rb_dir = tmp / "rails-app"
+            rb_dir.mkdir()
+            (rb_dir / "Gemfile").write_text("source 'https://rubygems.org'\n", encoding="utf-8")
+            self.assertEqual(detect_repo_stack(rb_dir), ["Ruby / Rails"])
+
+            fl_dir = tmp / "flutter-app"
+            fl_dir.mkdir()
+            (fl_dir / "pubspec.yaml").write_text("name: app\nflutter:\n  sdk: flutter\n", encoding="utf-8")
+            self.assertEqual(detect_repo_stack(fl_dir), ["Mobile (Flutter / Dart)"])
+
+            rn_dir = tmp / "rn-app"
+            rn_dir.mkdir()
+            (rn_dir / "package.json").write_text(json.dumps({"dependencies": {"react": "18.0.0", "react-native": "0.74.0"}}), encoding="utf-8")
+            self.assertEqual(detect_repo_stack(rn_dir), ["Mobile (React Native / Expo)"])
+
+            sv_dir = tmp / "svelte-app"
+            sv_dir.mkdir()
+            (sv_dir / "package.json").write_text(json.dumps({"dependencies": {"svelte": "^5.0.0"}}), encoding="utf-8")
+            self.assertEqual(detect_repo_stack(sv_dir), ["Svelte / SvelteKit"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_new_rule_packs_catch_python_go_rust_jvm_dotnet_ruby_mobile_and_ci_risks(self):
+        py_hits = scan_extra_rules(
+            {"app/views.py": [(4, "data = yaml.load(raw_payload)"), (5, "subprocess.run(cmd, shell=True)")]},
+            settings={"builtin_rule_packs": "auto"},
+            detected_stacks=["Python"],
+        )
+        self.assertEqual({h["rule"] for h in py_hits}, {"PY_UNSAFE_DESERIALIZATION", "PY_SUBPROCESS_SHELL_TRUE"})
+
+        go_hits = scan_extra_rules(
+            {"db/repo.go": [(12, 'rows, err := db.Query("SELECT * FROM users WHERE id = " + id)')]},
+            settings={"builtin_rule_packs": "auto"},
+            detected_stacks=["Go"],
+        )
+        self.assertIn("GO_SQL_STRING_CONCAT", {h["rule"] for h in go_hits})
+
+        rs_hits = scan_extra_rules(
+            {"src/handler.rs": [(8, "let val = cfg.unwrap();"), (9, "std::thread::sleep(dur);")]},
+            settings={"builtin_rule_packs": "auto"},
+            detected_stacks=["Rust"],
+        )
+        self.assertEqual({h["rule"] for h in rs_hits}, {"RUST_UNWRAP_OR_EXPECT_PROD", "RUST_BLOCKING_IO_IN_ASYNC"})
+
+        cs_hits = scan_extra_rules(
+            {"Controllers/PayController.cs": [(15, "var rows = ctx.Orders.FromSqlRaw($\"SELECT * FROM Orders WHERE Id = {id}\");"), (16, "var x = task.Result;")]},
+            settings={"builtin_rule_packs": "auto"},
+            detected_stacks=[".NET / C#"],
+        )
+        self.assertEqual({h["rule"] for h in cs_hits}, {"JVM_DOTNET_SQL_CONCAT", "DOTNET_ASYNC_VOID_OR_SYNC_WAIT"})
+
+        rb_hits = scan_extra_rules(
+            {"app/controllers/users_controller.rb": [(10, 'User.where("email = #{params[:email]}")'), (11, "params.permit!")]},
+            settings={"builtin_rule_packs": "auto"},
+            detected_stacks=["Ruby / Rails"],
+        )
+        self.assertEqual({h["rule"] for h in rb_hits}, {"RAILS_RAW_SQL_INTERPOLATION", "RAILS_PERMIT_BANG"})
+
+        mob_hits = scan_extra_rules(
+            {
+                "android/app/src/main/AndroidManifest.xml": [(5, '<application android:usesCleartextTraffic="true">')],
+                "src/auth/session.ts": [(9, "await AsyncStorage.setItem('auth_token', jwt);")],
+            },
+            settings={"builtin_rule_packs": "auto"},
+            detected_stacks=["Mobile (React Native / Expo)"],
+        )
+        self.assertEqual({h["rule"] for h in mob_hits}, {"MOBILE_CLEARTEXT_TRAFFIC_ENABLED", "MOBILE_INSECURE_PLAIN_STORAGE"})
+
+        ci_hits = scan_extra_rules(
+            {
+                "Dockerfile": [(1, "FROM node:latest"), (2, "USER root")],
+                ".github/workflows/pr.yml": [(18, 'run: echo "${{ github.event.pull_request.title }}"')],
+            },
+            settings={"builtin_rule_packs": "auto"},
+            detected_stacks=["Containers / CI"],
+        )
+        self.assertEqual(
+            {h["rule"] for h in ci_hits},
+            {"DOCKER_UNPINNED_LATEST_IMAGE", "CONTAINER_PRIVILEGED_OR_ROOT", "GHA_UNTRUSTED_EVENT_SCRIPT_INJECTION"},
+        )
+
+    def test_expanded_quality_gate_discovery_and_cargo_audit_parser(self):
+        tmp = Path(tempfile.mkdtemp(prefix="cr-gates-multi-"))
+        try:
+            (tmp / "go.mod").write_text("module example.com/app\n", encoding="utf-8")
+            (tmp / "main.go").write_text("package main\n", encoding="utf-8")
+            (tmp / "Cargo.toml").write_text("[package]\nname = \"app\"\n", encoding="utf-8")
+            (tmp / "Cargo.lock").write_text("[[package]]\nname = \"serde\"\n", encoding="utf-8")
+
+            with patch("worktree_verify.shutil.which", side_effect=lambda name, **kw: f"/usr/bin/{name}" if name in {"go", "cargo"} else None):
+                cmds = dict(discover_quality_commands(tmp, ["main.go"]))
+                self.assertEqual(cmds["go:vet"], "go vet ./...")
+                self.assertEqual(cmds["go:test"], "go test ./...")
+                self.assertEqual(cmds["rust:check"], "cargo check --quiet")
+                self.assertEqual(cmds["rust:test"], "cargo test")
+
+            cargo_json = json.dumps({
+                "vulnerabilities": {
+                    "list": [
+                        {
+                            "advisory": {"id": "RUSTSEC-2026-0001", "package": "openssl", "title": "Buffer issue", "cvss": 9.1},
+                            "package": {"version": "0.10.1"},
+                            "versions": {"patched": [">=0.10.60"]},
+                        }
+                    ]
+                }
+            })
+            fake_cargo = subprocess.CompletedProcess(args=["cargo"], returncode=1, stdout=cargo_json, stderr="")
+            with patch("worktree_verify.shutil.which", return_value="/usr/bin/cargo"), patch(
+                "worktree_verify.subprocess.run", return_value=fake_cargo
+            ):
+                audit = run_dependency_audit(tmp, env={"PATH": "/usr/bin"})
+            self.assertEqual(audit["status"], "RAN")
+            self.assertEqual(audit["tool"], "cargo-audit")
+            self.assertEqual(audit["counts"]["critical"], 1)
+            self.assertEqual(audit["top_advisories"][0]["module"], "openssl")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

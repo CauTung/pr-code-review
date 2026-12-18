@@ -1,0 +1,41 @@
+{
+  "name": "mobile_apps",
+  "description": "Mobile (Flutter, React Native, iOS Swift, Android Kotlin/Java) transport, storage, and WebView safety rules",
+  "stack_match": [
+    "Mobile (Flutter / Dart)",
+    "Mobile (React Native / Expo)",
+    "Mobile (iOS / Swift)",
+    "Java / Kotlin"
+  ],
+  "generated_artifact_patterns": [],
+  "rules": [
+    {
+      "id": "MOBILE_CLEARTEXT_TRAFFIC_ENABLED",
+      "path_glob": ["*AndroidManifest.xml", "*Info.plist", "*.xml", "*.plist"],
+      "pattern": "(?:android:usesCleartextTraffic\\s*=\\s*['\"]true['\"]|NSAllowsArbitraryLoads)",
+      "message": "Cleartext HTTP traffic (`usesCleartextTraffic` / `NSAllowsArbitraryLoads`) enabled; enforce HTTPS/ATS or restrict to explicit local dev domains.",
+      "severity": "CRITICAL"
+    },
+    {
+      "id": "MOBILE_WEBVIEW_INSECURE_JS_OR_FILE",
+      "path_glob": ["*.java", "*.kt", "*.tsx", "*.ts", "*.js", "*.dart", "*.swift"],
+      "pattern": "(?:setJavaScriptEnabled\\s*\\(\\s*true\\s*\\)|setAllowFileAccess\\s*\\(\\s*true\\s*\\)|allowFileAccess\\s*:\\s*true)",
+      "message": "WebView JS execution or local file access enabled; verify origin allowlisting and disable `allowFileAccess` for untrusted URLs.",
+      "severity": "WARN"
+    },
+    {
+      "id": "MOBILE_INSECURE_PLAIN_STORAGE",
+      "path_glob": ["*.ts", "*.tsx", "*.js", "*.jsx", "*.java", "*.kt", "*.swift", "*.dart"],
+      "pattern": "(?:AsyncStorage\\.setItem|SharedPreferences[^;\\n]*\\.putString|UserDefaults\\.standard\\.set|prefs\\.setString)\\s*\\([^)\\n]*(?:token|jwt|secret|password|session|refresh)",
+      "message": "Sensitive token/secret written to unencrypted app storage; use Keychain/Keystore (`SecureStore`, `flutter_secure_storage`, `EncryptedSharedPreferences`).",
+      "severity": "WARN"
+    },
+    {
+      "id": "MOBILE_CLEARTEXT_HTTP_URL",
+      "path_glob": ["*.dart", "*.swift", "*.kt"],
+      "pattern": "['\"]http://(?!(?:localhost|127\\.0\\.0\\.1|10\\.0\\.2\\.2|schemas\\.android\\.com)\\b)[A-Za-z0-9.-]+",
+      "message": "Hardcoded non-local `http://` URL in mobile source; use `https://` to comply with ATS/Play Store transport security.",
+      "severity": "WARN"
+    }
+  ]
+}

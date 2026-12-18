@@ -1,0 +1,36 @@
+{
+  "name": "containers_ci",
+  "description": "Docker, Docker Compose, Kubernetes/Helm, and CI/CD workflow security & supply-chain rules",
+  "stack_match": ["Containers / CI"],
+  "generated_artifact_patterns": [],
+  "rules": [
+    {
+      "id": "DOCKER_CURL_PIPE_SHELL",
+      "path_glob": ["Dockerfile*", "*.sh", "*.yml", "*.yaml"],
+      "pattern": "(?i)\\b(?:curl|wget)\\b[^|\\n]*\\|\\s*(?:sh|bash|zsh)\\b",
+      "message": "Piping remote download directly into shell (`curl | sh`); pin version, verify checksum/signature, or install via package manager.",
+      "severity": "WARN"
+    },
+    {
+      "id": "DOCKER_UNPINNED_LATEST_IMAGE",
+      "path_glob": ["Dockerfile*"],
+      "pattern": "(?i)^\\s*FROM\\s+(?!scratch\\b)[^\\s:@]+(?::latest)?(?:\\s|$)",
+      "message": "Container `FROM` image lacks an explicit version tag or digest (`:latest` or untagged); pin an immutable version/SHA digest.",
+      "severity": "WARN"
+    },
+    {
+      "id": "CONTAINER_PRIVILEGED_OR_ROOT",
+      "path_glob": ["Dockerfile*", "*compose*.yml", "*compose*.yaml", "*.yml", "*.yaml"],
+      "pattern": "(?i)(?:^\\s*privileged\\s*:\\s*true\\b|^\\s*USER\\s+root\\s*$)",
+      "message": "Container runs with `privileged: true` or `USER root`; drop capabilities and switch to a non-root user.",
+      "severity": "WARN"
+    },
+    {
+      "id": "GHA_UNTRUSTED_EVENT_SCRIPT_INJECTION",
+      "path_glob": ["*.yml", "*.yaml"],
+      "pattern": "\\$\\{\\{\\s*github\\.event\\.(?:issue|pull_request|comment|discussion|review|head_commit)\\.[^}]+\\}\\}",
+      "message": "Untrusted `github.event.*` expression interpolated directly inside workflow YAML (`run:`); bind via an intermediate `env:` variable to prevent script injection.",
+      "severity": "CRITICAL"
+    }
+  ]
+}

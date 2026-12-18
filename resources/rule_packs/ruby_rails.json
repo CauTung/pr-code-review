@@ -1,0 +1,36 @@
+{
+  "name": "ruby_rails",
+  "description": "Ruby / Rails SQL interpolation, mass-assignment, XSS html_safe, and unsafe YAML/eval rules",
+  "stack_match": ["Ruby / Rails"],
+  "generated_artifact_patterns": [],
+  "rules": [
+    {
+      "id": "RAILS_RAW_SQL_INTERPOLATION",
+      "path_glob": ["*.rb"],
+      "pattern": "\\.(?:where|find_by_sql|order|pluck|group)\\s*\\(\\s*\"[^\"]*#\\{",
+      "message": "String interpolation inside ActiveRecord SQL method; use parameterized `where('col = ?', val)` or hash syntax.",
+      "severity": "CRITICAL"
+    },
+    {
+      "id": "RAILS_HTML_SAFE_OR_RAW",
+      "path_glob": ["*.rb", "*.erb"],
+      "pattern": "(?:\\.html_safe\\b|\\braw\\s*\\()",
+      "message": "`.html_safe` / `raw()` bypasses Rails HTML escaping; sanitize untrusted input first.",
+      "severity": "WARN"
+    },
+    {
+      "id": "RAILS_PERMIT_BANG",
+      "path_glob": ["*.rb"],
+      "pattern": "\\.permit!(?![A-Za-z0-9_])",
+      "message": "`.permit!` disables Strong Parameters mass-assignment protection; whitelist explicit attributes.",
+      "severity": "CRITICAL"
+    },
+    {
+      "id": "RUBY_UNSAFE_EVAL_OR_YAML",
+      "path_glob": ["*.rb"],
+      "pattern": "(?:\\bYAML\\.load\\s*\\(|(?<!\\.)\\beval\\s*\\()",
+      "message": "`YAML.load()` or `eval()` can execute arbitrary Ruby objects/code; prefer `YAML.safe_load()`.",
+      "severity": "CRITICAL"
+    }
+  ]
+}

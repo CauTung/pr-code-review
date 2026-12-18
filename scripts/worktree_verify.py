@@ -749,8 +749,75 @@ def discover_quality_commands(
         cmds.append(("python:py_compile", f"{_sh_quote(sys.executable)} -m py_compile {quoted_py}"))
         if shutil.which("ruff"):
             cmds.append(("python:ruff", f"ruff check {quoted_py}"))
+        if shutil.which("mypy") and (
+            (worktree_dir / "mypy.ini").is_file() or (worktree_dir / "pyproject.toml").is_file()
+        ):
+            cmds.append(("python:mypy", f"mypy {quoted_py}"))
+    venv_pytest = worktree_dir / ".venv" / ("Scripts/pytest.exe" if sys.platform.startswith("win") else "bin/pytest")
+    if not skip_tests and (
+        (worktree_dir / "pyproject.toml").is_file()
+        or (worktree_dir / "pytest.ini").is_file()
+        or (worktree_dir / "requirements.txt").is_file()
+    ):
+        pytest_bin = str(venv_pytest) if venv_pytest.is_file() else shutil.which("pytest")
+        if pytest_bin and ((worktree_dir / "tests").is_dir() or (worktree_dir / "pytest.ini").is_file()):
+            cmds.append(("python:pytest", f"{_sh_quote(pytest_bin)} -q"))
 
-    # 4. Optional sibling `process-task` template syntax linter (Liquid / Stencil)
+    # 4. Go (`go.mod`)
+    changed_go = [f for f in changed_files if f.endswith(".go") and (worktree_dir / f).is_file()]
+    if (worktree_dir / "go.mod").is_file() and shutil.which("go"):
+        if changed_go or not changed_files:
+            cmds.append(("go:vet", "go vet ./..."))
+        if not skip_tests:
+            cmds.append(("go:test", "go test ./..."))
+
+    # 5. Rust (`Cargo.toml`)
+    if (worktree_dir / "Cargo.toml").is_file() and shutil.which("cargo"):
+        cmds.append(("rust:check", "cargo check --quiet"))
+        if not skip_tests:
+            cmds.append(("rust:test", "cargo test"))
+
+    # 6. Ruby / Rails (`Gemfile`)
+    changed_rb = [f for f in changed_files if f.endswith(".rb") and (worktree_dir / f).is_file()]
+    if changed_rb and shutil.which("ruby"):
+        quoted_rb = " ".join(_sh_quote(f) for f in changed_rb[:60])
+        cmds.append(("ruby:syntax", f"for f in {quoted_rb}; do ruby -c \"$f\" >/dev/null || exit 1; done"))
+    if (worktree_dir / "Gemfile.lock").is_file() and shutil.which("bundle"):
+        if changed_rb and (worktree_dir / ".rubocop.yml").is_file():
+            quoted_rb = " ".join(_sh_quote(f) for f in changed_rb[:60])
+            cmds.append(("ruby:rubocop", f"bundle exec rubocop --force-exclusion {quoted_rb}"))
+        if not skip_tests and (worktree_dir / "spec").is_dir():
+            cmds.append(("ruby:rspec", "bundle exec rspec"))
+
+    # 7. Dart / Flutter (`pubspec.yaml`)
+    if (worktree_dir / "pubspec.yaml").is_file():
+        pubspec_txt = (worktree_dir / "pubspec.yaml").read_text(encoding="utf-8", errors="ignore")
+        is_flutter = "flutter:" in pubspec_txt
+        if is_flutter and shutil.which("flutter"):
+            cmds.append(("flutter:analyze", "flutter analyze --no-pub"))
+            if not skip_tests and (worktree_dir / "test").is_dir():
+                cmds.append(("flutter:test", "flutter test --no-pub"))
+        elif shutil.which("dart"):
+            cmds.append(("dart:analyze", "dart analyze"))
+            if not skip_tests and (worktree_dir / "test").is_dir():
+                cmds.append(("dart:test", "dart test"))
+
+    # 8. Java / Kotlin (`gradlew` / `pom.xml`) and .NET (`*.sln` / `*.csproj`)
+    if (worktree_dir / "gradlew").is_file():
+        cmds.append(("gradle:test" if not skip_tests else "gradle:compile", "./gradlew test --no-daemon" if not skip_tests else "./gradlew testClasses --no-daemon"))
+    elif (worktree_dir / "pom.xml").is_file() and shutil.which("mvn"):
+        cmds.append(("maven:test" if not skip_tests else "maven:compile", "mvn -q test" if not skip_tests else "mvn -q test-compile"))
+
+    if (
+        (worktree_dir / "Directory.Build.props").is_file()
+        or any(worktree_dir.glob("*.sln"))
+        or any(worktree_dir.glob("*.csproj"))
+    ) and shutil.which("dotnet"):
+        cmds.append(("dotnet:build", "dotnet build --nologo -v q"))
+        if not skip_tests:
+            cmds.append(("dotnet:test", "dotnet test --nologo --no-build"))
+
+    # 9. Optional sibling `process-task` template syntax linter (Liquid / Stencil)
     pt_root = resolve_process_task_root()
     if pt_root:
         tpl_linter = pt_root / "scripts" / "syntax" / "lint_template_syntax.py"
@@ -1312,6 +1379,101 @@ def _parse_advisories_json(tool: str, raw_stdout: str) -> Optional[Tuple[Dict[st
     if not txt:
         return None
 
+    if tool == "cargo-audit":
+        idx = txt.find("{")
+        if idx < 0:
+            return None
+        try:
+            data = json.loads(txt[idx:])
+        except Exception:
+            return None
+        vulns = ((data.get("vulnerabilities") or {}).get("list") or [])
+        for entry in vulns:
+            if not isinstance(entry, dict):
+                continue
+            adv = entry.get("advisory") or {}
+            cvss = adv.get("cvss")
+            sev = "high"
+            if isinstance(cvss, (int, float)):
+                if cvss >= 9.0:
+                    sev = "critical"
+                elif cvss >= 7.0:
+                    sev = "high"
+                elif cvss >= 4.0:
+                    sev = "moderate"
+                else:
+                    sev = "low"
+            patched = ((entry.get("versions") or {}).get("patched") or [])
+            counts[sev] = counts.get(sev, 0) + 1
+            advisories_out.append({
+                "severity": sev,
+                "module": str(adv.get("package") or ""),
+                "vulnerable_versions": str((entry.get("package") or {}).get("version") or ""),
+                "patched_versions": ", ".join(str(x) for x in patched[:2]) if isinstance(patched, list) else "",
+                "title": str(adv.get("title") or adv.get("id") or "")[:120],
+            })
+        counts["total"] = sum(counts[k] for k in ("critical", "high", "moderate", "low"))
+        advisories_out.sort(key=lambda a: _DEP_AUDIT_SEVERITY_RANK.get(a["severity"], 9))
+        return counts, advisories_out[:15]
+
+    if tool == "pip-audit":
+        idx = txt.find("{") if txt.lstrip().startswith("{") else txt.find("[")
+        if idx < 0:
+            return None
+        try:
+            parsed_pip = json.loads(txt[idx:])
+        except Exception:
+            return None
+        deps = parsed_pip.get("dependencies") if isinstance(parsed_pip, dict) else parsed_pip
+        if not isinstance(deps, list):
+            return None
+        for dep in deps:
+            if not isinstance(dep, dict):
+                continue
+            mod = str(dep.get("name") or "")
+            ver = str(dep.get("version") or "")
+            for v in (dep.get("vulns") or []):
+                if not isinstance(v, dict):
+                    continue
+                counts["high"] += 1
+                fix_vers = v.get("fix_versions") or []
+                advisories_out.append({
+                    "severity": "high",
+                    "module": mod,
+                    "vulnerable_versions": ver,
+                    "patched_versions": ", ".join(str(x) for x in fix_vers[:2]),
+                    "title": str(v.get("id") or v.get("description") or "")[:120],
+                })
+        counts["total"] = sum(counts[k] for k in ("critical", "high", "moderate", "low"))
+        return counts, advisories_out[:15]
+
+    if tool == "bundle-audit":
+        idx = txt.find("{")
+        if idx < 0:
+            return None
+        try:
+            data = json.loads(txt[idx:])
+        except Exception:
+            return None
+        for res in (data.get("results") or []):
+            if not isinstance(res, dict):
+                continue
+            adv = res.get("advisory") or {}
+            gem = res.get("gem") or {}
+            crit = str(adv.get("criticality") or "high").lower()
+            sev = "moderate" if crit == "medium" else (crit if crit in ("critical", "high", "moderate", "low") else "high")
+            counts[sev] = counts.get(sev, 0) + 1
+            advisories_out.append({
+                "severity": sev,
+                "module": str(gem.get("name") or ""),
+                "vulnerable_versions": str(gem.get("version") or ""),
+                "patched_versions": ", ".join(str(x) for x in (adv.get("patched_versions") or [])[:2]),
+                "title": str(adv.get("title") or adv.get("cve") or "")[:120],
+            })
+        counts["total"] = sum(counts[k] for k in ("critical", "high", "moderate", "low"))
+        advisories_out.sort(key=lambda a: _DEP_AUDIT_SEVERITY_RANK.get(a["severity"], 9))
+        return counts, advisories_out[:15]
+
     if tool == "yarn":
         for line in txt.splitlines():
             line = line.strip()
@@ -1409,12 +1571,15 @@ def run_dependency_audit(
     env: Optional[Dict[str, str]] = None,
     timeout: int = 60,
 ) -> Dict[str, Any]:
-    """Run lockfile dependency audit (`pnpm`/`npm`/`yarn`/`composer`) and parse severity counts."""
+    """Run lockfile dependency audit (`pnpm`/`npm`/`yarn`/`composer`/`cargo`/`pip-audit`/`bundle-audit`) and parse severity counts."""
     candidates: List[Tuple[str, str, List[str]]] = [
         ("pnpm-lock.yaml", "pnpm", ["pnpm", "audit", "--json"]),
         ("package-lock.json", "npm", ["npm", "audit", "--json"]),
         ("yarn.lock", "yarn", ["yarn", "audit", "--json"]),
         ("composer.lock", "composer", ["composer", "audit", "--format=json"]),
+        ("Cargo.lock", "cargo-audit", ["cargo", "audit", "--json"]),
+        ("Gemfile.lock", "bundle-audit", ["bundle-audit", "check", "--format", "json"]),
+        ("requirements.txt", "pip-audit", ["pip-audit", "-r", "requirements.txt", "--format", "json"]),
     ]
     chosen: Optional[Tuple[str, List[str]]] = None
     for lock_name, tool, cmd in candidates:
@@ -1469,7 +1634,7 @@ def _suggest_audit_slices(paths: List[str]) -> Dict[str, List[str]]:
     }
     for p in paths:
         low = p.lower().replace("\\", "/")
-        if any(k in low for k in ("sst.config", "infra/", "wrangler.", "cloudflare", ".gitlab-ci", ".github/workflows", "ops/iam", "lightsail", "terraform", ".tf", "nginx")):
+        if any(k in low for k in ("sst.config", "infra/", "wrangler.", "cloudflare", ".gitlab-ci", ".github/workflows", "ops/iam", "lightsail", "terraform", ".tf", "nginx", "dockerfile", "compose.y", "chart.yaml")):
             slices["iac_edge_headers"].append(p)
         elif any(k in low for k in ("/auth", "guard", "policy", "policies", "route-policies", "rate-limit", "rate_limit", "session", "/users/")):
             slices["auth_session"].append(p)
@@ -1479,7 +1644,7 @@ def _suggest_audit_slices(paths: List[str]) -> Dict[str, List[str]]:
             slices["storage_media"].append(p)
         elif any(k in low for k in ("sanitize", "/content/", "sql", "geocod", "routing", "jobs/", "worker", "cron", "lambda", "migrations/")):
             slices["injection_sanitizers_workers"].append(p)
-        elif any(k in low for k in ("proxy.ts", "middleware", "next.config", "instrumentation", "app/api/", "src/app/", "components/", "features/", ".tsx", ".jsx", ".vue", ".svelte")):
+        elif any(k in low for k in ("proxy.ts", "middleware", "next.config", "instrumentation", "app/api/", "src/app/", "components/", "features/", ".tsx", ".jsx", ".vue", ".svelte", ".astro", ".dart", ".swift")):
             slices["frontend_boundaries"].append(p)
         else:
             slices["other"].append(p)

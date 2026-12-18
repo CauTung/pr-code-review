@@ -1,0 +1,36 @@
+{
+  "name": "rust_systems",
+  "description": "Rust production panic, unsafe audit, command shell injection, and async blocking I/O rules",
+  "stack_match": ["Rust"],
+  "generated_artifact_patterns": [],
+  "rules": [
+    {
+      "id": "RUST_UNWRAP_OR_EXPECT_PROD",
+      "path_glob": ["*.rs"],
+      "pattern": "\\.(?:unwrap|expect)\\s*\\(",
+      "message": "`.unwrap()` / `.expect()` can panic on runtime errors in production code; propagate with `?` or handle gracefully.",
+      "severity": "WARN"
+    },
+    {
+      "id": "RUST_UNSAFE_BLOCK",
+      "path_glob": ["*.rs"],
+      "pattern": "\\bunsafe\\s+(?:fn\\b|impl\\b|\\{)",
+      "message": "`unsafe` block/fn introduced; verify `// SAFETY:` invariants and memory/aliasing soundness.",
+      "severity": "WARN"
+    },
+    {
+      "id": "RUST_COMMAND_SHELL_INJECTION",
+      "path_glob": ["*.rs"],
+      "pattern": "Command::new\\s*\\(\\s*['\"](?:sh|bash|cmd(?:\\.exe)?|powershell)['\"]\\s*\\)",
+      "message": "Spawning OS shell via `Command::new`; pass executable + `.arg()` list directly to avoid shell injection.",
+      "severity": "WARN"
+    },
+    {
+      "id": "RUST_BLOCKING_IO_IN_ASYNC",
+      "path_glob": ["*.rs"],
+      "pattern": "(?:std::fs::|std::thread::sleep\\s*\\()",
+      "message": "Blocking `std::fs` or `std::thread::sleep` call; if invoked on an async executor (`tokio`), use `tokio::fs`/`tokio::time::sleep` or `spawn_blocking`.",
+      "severity": "WARN"
+    }
+  ]
+}

@@ -1,7 +1,15 @@
 {
   "name": "frontend_web",
   "description": "Generic Frontend / Next.js / CSS / browser-timezone warnings",
-  "stack_match": ["Next.js / React", "Vue / Nuxt", "React", "Node / TypeScript"],
+  "stack_match": [
+    "Next.js / React",
+    "Vue / Nuxt",
+    "React",
+    "Svelte / SvelteKit",
+    "Astro",
+    "Angular",
+    "Node / TypeScript"
+  ],
   "generated_artifact_patterns": [],
   "rules": [
     {

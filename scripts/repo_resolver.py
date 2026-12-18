@@ -362,12 +362,24 @@ def detect_repo_stack(repo_dir: Path) -> List[str]:
             for d in pkg_dirs
             for cfg in ("next.config.js", "next.config.mjs", "next.config.ts")
         )
-        has_nuxt_cfg = any((d / "nuxt.config.ts").is_file() for d in pkg_dirs)
+        has_nuxt_cfg = any((d / cfg).is_file() for d in pkg_dirs for cfg in ("nuxt.config.ts", "nuxt.config.js", "nuxt.config.mjs"))
+        has_svelte_cfg = any((d / cfg).is_file() for d in pkg_dirs for cfg in ("svelte.config.js", "svelte.config.ts", "svelte.config.mjs"))
+        has_astro_cfg = any((d / cfg).is_file() for d in pkg_dirs for cfg in ("astro.config.mjs", "astro.config.ts", "astro.config.js"))
+        has_angular_cfg = any((d / "angular.json").is_file() for d in pkg_dirs)
+
+        if "react-native" in deps or "expo" in deps:
+            stacks.append("Mobile (React Native / Expo)")
         if "next" in deps or has_next_cfg:
             stacks.append("Next.js / React")
         elif "nuxt" in deps or "vue" in deps or has_nuxt_cfg:
             stacks.append("Vue / Nuxt")
-        elif "react" in deps:
+        elif "@sveltejs/kit" in deps or "svelte" in deps or has_svelte_cfg:
+            stacks.append("Svelte / SvelteKit")
+        elif "astro" in deps or has_astro_cfg:
+            stacks.append("Astro")
+        elif "@angular/core" in deps or has_angular_cfg:
+            stacks.append("Angular")
+        elif "react" in deps and "Mobile (React Native / Expo)" not in stacks:
             stacks.append("React")
 
         if any(dep in deps for dep in _BACKEND_JS_DEPS):
@@ -394,6 +406,36 @@ def detect_repo_stack(repo_dir: Path) -> List[str]:
     if (repo_dir / "go.mod").is_file():
         stacks.append("Go")
 
+    if (repo_dir / "Cargo.toml").is_file():
+        stacks.append("Rust")
+
+    if any(
+        (repo_dir / f).is_file()
+        for f in ("pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
+    ):
+        stacks.append("Java / Kotlin")
+
+    if (
+        (repo_dir / "Directory.Build.props").is_file()
+        or any(repo_dir.glob("*.sln"))
+        or any(repo_dir.glob("*.csproj"))
+        or any(repo_dir.glob("*/*.csproj"))
+    ):
+        stacks.append(".NET / C#")
+
+    if (repo_dir / "Gemfile").is_file() or (repo_dir / "config" / "routes.rb").is_file():
+        stacks.append("Ruby / Rails")
+
+    if (repo_dir / "pubspec.yaml").is_file():
+        stacks.append("Mobile (Flutter / Dart)")
+
+    if (
+        (repo_dir / "Package.swift").is_file()
+        or any(repo_dir.glob("*.xcodeproj"))
+        or any(repo_dir.glob("*.xcworkspace"))
+    ):
+        stacks.append("Mobile (iOS / Swift)")
+
     has_iac_or_edge = (
         (repo_dir / "sst.config.ts").is_file()
         or (repo_dir / "sst.config.mjs").is_file()
@@ -407,6 +449,20 @@ def detect_repo_stack(repo_dir: Path) -> List[str]:
     )
     if has_iac_or_edge:
         stacks.append("IaC / Edge")
+
+    has_containers_or_ci = (
+        (repo_dir / "Dockerfile").is_file()
+        or any(repo_dir.glob("Dockerfile.*"))
+        or (repo_dir / "docker-compose.yml").is_file()
+        or (repo_dir / "docker-compose.yaml").is_file()
+        or (repo_dir / "compose.yml").is_file()
+        or (repo_dir / "compose.yaml").is_file()
+        or (repo_dir / "Chart.yaml").is_file()
+        or (repo_dir / ".github" / "workflows").is_dir()
+        or (repo_dir / ".gitlab-ci.yml").is_file()
+    )
+    if has_containers_or_ci:
+        stacks.append("Containers / CI")
 
     return stacks or ["Generic"]
 

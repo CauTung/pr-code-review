@@ -1,12 +1,21 @@
 {
   "name": "security_backend",
   "description": "Strict backend security rules for proxy headers, session cookie caching, CORS, TLS verification, and crypto RNG",
-  "stack_match": ["Backend API (Node/TypeScript)", "Laravel / PHP", "Python", "Go"],
+  "stack_match": [
+    "Backend API (Node/TypeScript)",
+    "Laravel / PHP",
+    "Python",
+    "Go",
+    "Rust",
+    "Java / Kotlin",
+    ".NET / C#",
+    "Ruby / Rails"
+  ],
   "generated_artifact_patterns": [],
   "rules": [
     {
       "id": "X_FORWARDED_FOR_DIRECT_TRUST",
-      "path_glob": ["*.ts", "*.js", "*.py", "*.php", "*.go"],
+      "path_glob": ["*.ts", "*.js", "*.py", "*.php", "*.go", "*.rs", "*.java", "*.kt", "*.cs", "*.rb"],
       "pattern": "(?:x-forwarded-for|x-real-ip)",
       "message": "Direct read of client-spoofable `x-forwarded-for`/`x-real-ip`; use framework-verified `request.ip` / trusted proxy source IP.",
       "severity": "WARN"
@@ -20,14 +29,14 @@
     },
     {
       "id": "CORS_WILDCARD_ORIGIN",
-      "path_glob": ["*.ts", "*.js", "*.py", "*.php", "*.go"],
+      "path_glob": ["*.ts", "*.js", "*.py", "*.php", "*.go", "*.rs", "*.java", "*.kt", "*.cs", "*.rb"],
       "pattern": "(?:(?i:\\bcors\\b)[^\\n;]*\\borigin\\s*:\\s*(?:true|['\"]\\*['\"])|allow_origins\\s*=\\s*\\[\\s*['\"]\\*['\"]\\s*\\]|CORS_ALLOW_ALL_ORIGINS\\s*=\\s*True|Access-Control-Allow-Origin['\",\\s:]+\\*)",
       "message": "Permissive CORS `origin: true` or `*` weakens origin isolation; pin explicit trusted HTTPS origins.",
       "severity": "CRITICAL"
     },
     {
       "id": "TLS_VERIFY_DISABLED",
-      "path_glob": ["*.ts", "*.js", "*.py", "*.php", "*.go"],
+      "path_glob": ["*.ts", "*.js", "*.py", "*.php", "*.go", "*.rs", "*.java", "*.kt", "*.cs", "*.rb"],
       "pattern": "(?:rejectUnauthorized\\s*:\\s*false|NODE_TLS_REJECT_UNAUTHORIZED\\s*=\\s*['\"]?0|\\b(?:requests|httpx|urllib|session|client)\\b[^\\n]*\\bverify\\s*=\\s*False\\b)",
       "message": "TLS certificate verification disabled (`rejectUnauthorized: false` / `verify=False`); vulnerable to MITM.",
       "severity": "CRITICAL"
@@ -41,7 +50,7 @@
     },
     {
       "id": "UNTRUSTED_HOST_HEADER_FETCH",
-      "path_glob": ["*.ts", "*.js", "*.py", "*.php", "*.go"],
+      "path_glob": ["*.ts", "*.js", "*.py", "*.php", "*.go", "*.rs", "*.java", "*.kt", "*.cs", "*.rb"],
       "pattern": "(?:fetch|axios|http\\.|https\\.|requests\\.|origin\\s*=|url\\s*=|\\$\\{).*(?:headers\\s*(?:\\[\\s*['\"]host['\"]\\s*\\]|\\.host\\b)|Host['\"]\\s*\\])",
       "message": "Outbound request URL, origin, or cache key derived from untrusted `Host` header; resolve from a configured server origin allowlist to prevent SSRF/cache poisoning.",
       "severity": "WARN"

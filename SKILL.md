@@ -109,7 +109,7 @@ $CR ship <MR_URL> --channel <auto|gitlab|clickup|both|none> [--gitlab-file FILE 
 
 ## References & Resources
 
-- [`references/platform_lenses.md`](references/platform_lenses.md) — Universal Stack-Agnostic Lens (§0), 5 stack quick-refs, and config-driven diff-risk rule packs (`review.*`).
+- [`references/platform_lenses.md`](references/platform_lenses.md) — Universal Stack-Agnostic Lens (§0), stack quick-refs, and config-driven diff-risk rule packs (`review.*`).
 - [`references/review_checklist.md`](references/review_checklist.md) — Sibling audit, state-transition walkthrough, Merge-Blocking Test criteria, 3-bucket evidence matrix, recurring taxonomy, and Dev Bug vs Spec Gap rules.
 - [`references/comment_templates.md`](references/comment_templates.md) — Canonical `findings.md` SSOT workflow, channel de-duplication, Verdict-first Templates A–E, and 4-line finding shape.
 - [`resources/README.md`](resources/README.md) — Built-in stack `rule_packs/*.json`, SSOT `templates/*.md`, and `data/adversarial_probes.json`.

@@ -1,0 +1,43 @@
+{
+  "name": "jvm_and_dotnet",
+  "description": "Java / Kotlin (Spring, JDBC) and .NET / C# SQL injection, deserialization, CORS, and async safety rules",
+  "stack_match": ["Java / Kotlin", ".NET / C#"],
+  "generated_artifact_patterns": [],
+  "rules": [
+    {
+      "id": "JVM_DOTNET_SQL_CONCAT",
+      "path_glob": ["*.java", "*.kt", "*.cs"],
+      "pattern": "(?:\\.(?:execute|executeQuery|executeUpdate)\\s*\\([^)\\n]*\\+|\\bFromSqlRaw\\s*\\([^)\\n]*(?:\\$['\"]|\\+)|@Query\\s*\\([^)\\n]*\\+)",
+      "message": "Dynamic SQL built via string concatenation/interpolation (`execute*`/`FromSqlRaw`/`@Query`); use parameterized `PreparedStatement`/`FromSqlInterpolated`.",
+      "severity": "CRITICAL"
+    },
+    {
+      "id": "JVM_DOTNET_UNSAFE_DESERIALIZATION",
+      "path_glob": ["*.java", "*.kt", "*.cs"],
+      "pattern": "(?:\\bObjectInputStream\\b|\\bBinaryFormatter\\b|\\bTypeNameHandling\\.(?:All|Objects|Arrays|Auto)\\b)",
+      "message": "Unsafe binary/polymorphic deserialization (`ObjectInputStream`/`BinaryFormatter`/`TypeNameHandling`); use safe JSON schemas or explicit binder allowlists.",
+      "severity": "CRITICAL"
+    },
+    {
+      "id": "SPRING_WILDCARD_CORS",
+      "path_glob": ["*.java", "*.kt"],
+      "pattern": "@CrossOrigin\\s*\\([^)\\n]*['\"]\\*['\"]",
+      "message": "`@CrossOrigin(\"*\")` allows arbitrary origins; pin explicit trusted origins.",
+      "severity": "CRITICAL"
+    },
+    {
+      "id": "DOTNET_ASYNC_VOID_OR_SYNC_WAIT",
+      "path_glob": ["*.cs"],
+      "pattern": "(?:\\basync\\s+void\\b|\\.(?:Result|Wait\\(\\)|GetAwaiter\\(\\)\\.GetResult\\(\\)))",
+      "message": "`async void` (unhandled exception crash) or sync-over-async (`.Result`/`.Wait()`) risks deadlocks and thread-pool starvation; return `Task` and `await`.",
+      "severity": "WARN"
+    },
+    {
+      "id": "JVM_RESTTEMPLATE_NO_TIMEOUT",
+      "path_glob": ["*.java", "*.kt"],
+      "pattern": "\\bnew\\s+RestTemplate\\s*\\(\\s*\\)",
+      "message": "`new RestTemplate()` uses infinite default timeouts; configure connect/read timeouts via `RestTemplateBuilder` or `HttpClient`.",
+      "severity": "WARN"
+    }
+  ]
+}

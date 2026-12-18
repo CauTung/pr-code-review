@@ -1,7 +1,16 @@
 {
   "name": "database_migrations",
   "description": "SQL migration safety rules for monetary precision, destructive DDL, and unbounded mutations",
-  "stack_match": ["Backend API (Node/TypeScript)", "Laravel / PHP", "Python", "Go"],
+  "stack_match": [
+    "Backend API (Node/TypeScript)",
+    "Laravel / PHP",
+    "Python",
+    "Go",
+    "Rust",
+    "Java / Kotlin",
+    ".NET / C#",
+    "Ruby / Rails"
+  ],
   "generated_artifact_patterns": [],
   "rules": [
     {

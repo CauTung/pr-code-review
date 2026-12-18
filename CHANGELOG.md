@@ -8,6 +8,10 @@
   - Replaced Antigravity-only tool directives in [`SKILL.md`](SKILL.md) and `references/*.md` with agent-agnostic workflow phrasing, and documented Gemini (default), Claude Code, and Codex CLI installation in [`README.md`](README.md).
   - Removed all remaining personal, author-handle, timezone-specific, and client/project strings across `LICENSE`, `README.md`, `references/`, `scripts/clickup_bridge.py`, and `tests/test_cr.py` (making status-exempt markers 100% config/env-driven).
   - Renamed draft templates in `resources/templates/` to platform-agnostic names (`pr_review.md`, `pr_re_review.md`, `pr_approved.md`, `tracker_review_status.md`, `tracker_merged.md`, `tracker_pm_et.md`) with legacy-name fallback in `render_resource_template()`.
+- **Multi-Stack Rule Packs, Quality Gates & Dependency Audit Expansion (`scripts/repo_resolver.py`, `scripts/worktree_verify.py`, `resources/rule_packs/*.json`, `references/platform_lenses.md`):**
+  - Expanded `detect_repo_stack()` to cover Svelte/SvelteKit, Astro, Angular, Rust, Java/Kotlin, .NET/C#, Ruby/Rails, Mobile (React Native/Expo, Flutter/Dart, iOS/Swift), and Containers/CI alongside existing web, CMS, Python, Go, and IaC stacks.
+  - Added 7 built-in rule packs (`python_backend.json`, `go_backend.json`, `rust_systems.json`, `jvm_and_dotnet.json`, `ruby_rails.json`, `mobile_apps.json`, `containers_ci.json`) and broadened `stack_match` in `frontend_web`, `seo_geo`, `backend_api`, `security_backend`, and `database_migrations`.
+  - Extended `discover_quality_commands()` (`pytest`/`mypy`, `go vet`/`go test`, `cargo check`/`test`, `ruby -c`/`rubocop`/`rspec`, `dart`/`flutter`, `gradlew`/`mvn`, `dotnet`) and `run_dependency_audit()` (`Cargo.lock`, `Gemfile.lock`, `requirements.txt` via `cargo-audit`/`bundle-audit`/`pip-audit`).
 
 ## `v2.6.1` — `2026-12-16`
 
