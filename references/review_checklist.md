@@ -19,7 +19,7 @@
 - **Schema & Migration Parity**: When code reads new DB columns, CMS fields, environment config keys, or JSON schemas, confirm migration/seed definitions and backward-compatible fallbacks are updated in sync.
 - **CMS / Admin Editor Lifecycle** *(when applicable)*: Ensure configurable components expose proper schema/preset metadata, handle dynamic mount/reorder/unmount lifecycle events, render clean editor placeholders, and hide empty containers on production storefronts.
 - **Locale, Currency, Timezone & URL Precision**: Guard 0-decimal currency formatters (`minimumFractionDigits` + `maximumFractionDigits`), preserve query params across locale/currency/auth redirects, and use framework locale-aware URL builders instead of hardcoded root-relative paths.
-- **Timezone Consistency & Role-Based Payload Redaction**: Verify `datetime-local`/ISO parsing and formatting use the canonical business timezone (e.g. `Asia/Ho_Chi_Minh`) rather than the browser's local timezone. When redacting totals or fee breakdowns for a restricted viewer role (e.g. Staff/Partner), verify component fields (`unitPrice`, `lineAmount`, `subtotal`) cannot be used to reverse-engineer hidden fees.
+- **Timezone Consistency & Role-Based Payload Redaction**: Verify `datetime-local`/ISO parsing and formatting use the canonical configured business timezone rather than the browser's local timezone. When redacting totals or fee breakdowns for a restricted viewer role (e.g. Staff/Partner), verify component fields (`unitPrice`, `lineAmount`, `subtotal`) cannot be used to reverse-engineer hidden fees.
 
 ## 2. State-Transition Walkthrough & Cross-Component UI Collisions
 Before approving, mentally simulate real user and runtime transitions instead of reading static code in isolation:

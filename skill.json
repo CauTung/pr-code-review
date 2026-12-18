@@ -75,7 +75,7 @@
     {
       "name": "clickup_bridge",
       "entrypoint": "scripts/clickup_bridge.py",
-      "description": "Portable bridge to task-sync-tool enforcing ClickUp Sequential Status Flow, MR-dedicate exemption, Vietnamese salutations, and zero-local-path validation.",
+      "description": "Portable bridge to task-sync-tool enforcing ClickUp Sequential Status Flow, policy-based status exemption, optional member salutations, and zero-local-path validation.",
       "args": []
     }
   ]

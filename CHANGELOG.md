@@ -6,6 +6,7 @@
   - Updated `resolve_process_task_root()` and `resolve_review_chrome_profile_dir()` in [`scripts/env_paths.py`](scripts/env_paths.py) to keep Gemini (`~/.gemini/...`) as default while supporting `CR_BROWSER_PROFILE_DIR`, `config/local.json -> browser_profile_dir`, Claude Code (`~/.claude/skills/`, `CLAUDE_CONFIG_DIR`), Codex CLI (`~/.codex/skills/`, `CODEX_HOME`), and `.agents/skills/` fallbacks.
   - Added `.codex/` to `BLACKLIST_PREFIXES` in [`scripts/worktree_verify.py`](scripts/worktree_verify.py) and expanded instruction-file discovery (`AGENTS.override.md`, `.claude/CLAUDE.md`, `GEMINI.md`, `.gemini/GEMINI.md`) in [`scripts/repo_resolver.py`](scripts/repo_resolver.py) and [`scripts/clickup_bridge.py`](scripts/clickup_bridge.py).
   - Replaced Antigravity-only tool directives in [`SKILL.md`](SKILL.md) and `references/*.md` with agent-agnostic workflow phrasing, and documented Gemini (default), Claude Code, and Codex CLI installation in [`README.md`](README.md).
+  - Removed all remaining personal, author-handle, timezone-specific, and client/project strings across `LICENSE`, `README.md`, `references/`, `scripts/clickup_bridge.py`, and `tests/test_cr.py` (making status-exempt markers 100% config/env-driven).
 
 ## `v2.6.1` — `2026-12-16`
 

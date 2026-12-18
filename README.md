@@ -12,7 +12,7 @@ Portable, stack-agnostic Senior Tech Lead PR/MR code review & merge skill powere
 
 1. Clone the repository:
    ```bash
-   git clone git@github.com:CauTung/pr-code-review.git
+   git clone <repo-url>/pr-code-review.git
    ```
 2. Link or register the skill directory for your agent:
    - **Gemini / Antigravity *(Default)***:

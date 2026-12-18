@@ -6,7 +6,7 @@ Portable bridge to `task_sync.py` (resolved dynamically via `env_paths.py`):
 - Syncs & locates exact `tasks/<TASK_ID>/` folder across any configured workspace root
 - Extracts ClickUp status, budget (`estimated_h` vs `spent_h`), assignee `@mention`,
   and Vietnamese pronouns (`call` / `self`) from `task-sync-tool/config.json`
-- Enforces MR-Dedicate (`[JiraMR]`) exemption and Sequential Status Flow Guard (`in progress` first)
+- Enforces policy-exempt marker (`mr_dedicate_markers`) guard and Sequential Status Flow Guard (`in progress` first)
 - Scaffolds optional drafts inside `tasks/<TASK_ID>/evidence/changelog/` and validates zero local paths
 """
 
@@ -73,7 +73,7 @@ def _resolve_pre_dev_statuses(review_cfg: Dict[str, Any], task_sync_cfg: Dict[st
 
 
 def _resolve_mr_dedicate_markers(review_cfg: Dict[str, Any], task_sync_cfg: Dict[str, Any]) -> List[str]:
-    markers = ["[jiramr]"]
+    markers: List[str] = []
     raw_lists = [
         review_cfg.get("mr_dedicate_markers") or [],
         ((task_sync_cfg.get("clickup") or {}).get("mr_dedicate_markers") or []),
@@ -482,7 +482,7 @@ def scaffold_changelog_draft(
     elif kind == "review-status":
         if snapshot["is_mr_dedicate"]:
             raise RuntimeError(
-                f"Task {task_id} is an MR Dedicate project ([JiraMR]) — ClickUp internal status draft is forbidden by policy."
+                f"Task {task_id} matches a status-exempt policy marker — ClickUp internal status draft is forbidden by policy."
             )
         out_path = c_dir / f"{mr_tag}_review_status.md"
         v_str = (doc.get("verdict") if doc else "") or verdict or "REQUEST CHANGES"
@@ -558,7 +558,7 @@ def scaffold_changelog_draft(
     elif kind == "merged":
         if snapshot["is_mr_dedicate"]:
             raise RuntimeError(
-                f"Task {task_id} is an MR Dedicate project ([JiraMR]) — ClickUp `internal_reviewed_merged.md` is forbidden by policy."
+                f"Task {task_id} matches a status-exempt policy marker — ClickUp `internal_reviewed_merged.md` is forbidden by policy."
             )
         out_path = c_dir / "internal_reviewed_merged.md"
         v_str = (doc.get("verdict") if doc else "") or verdict or "APPROVED"
@@ -638,7 +638,7 @@ def validate_clickup_draft(
     warnings_out: Optional[List[str]] = None,
     require_critical_security: bool = False,
 ) -> Tuple[bool, List[str]]:
-    """Pre-flight validator enforcing ClickUp comment hygiene, company KPI policy, and canonical findings SSOT."""
+    """Pre-flight validator enforcing ClickUp comment hygiene, tracker policy, and canonical findings SSOT."""
     errors: List[str] = []
     p = Path(file_path).expanduser().resolve()
 
@@ -668,7 +668,7 @@ def validate_clickup_draft(
 
     if is_mr_dedicate and target_status:
         errors.append(
-            "MR Dedicate project ([JiraMR] / policy exempt) detected: ClickUp internal status transitions are strictly forbidden."
+            "Status-exempt policy marker detected: ClickUp internal status transitions are strictly forbidden."
         )
 
     if target_status:

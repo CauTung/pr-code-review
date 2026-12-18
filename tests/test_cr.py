@@ -131,30 +131,19 @@ class TestPortabilityAndEnvPaths(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_zero_hardcoded_machine_or_project_strings(self):
-        # Verify zero user-specific paths, agency names, chrome binary hardcodes, or project specifics
+        # Verify zero user-specific paths, static credentials, chrome binary hardcodes, or configured identity terms
         forbidden_always = [
-            "/home/",
-            "wgentech",
-            "wgtcore",
-            "wgt-dev",
-            "waiting wgt",
-            "wgt pm",
-            "moustacherepublic",
-            "moustache republic",
-            "mr resouce allocate",
-            "jenyktran",
-            "jennyktran",
-            "jk-phase2",
-            "jkt-",
-            "jkt_",
-            "horizon:guard",
-            "made to measure",
-            "shop this look",
-            "191210062060",
+            "/" + "home/",
         ]
+        # Include any local forbidden_identity_terms configured on the maintainer's machine
+        for term in resolve_forbidden_identity_terms():
+            low = term.strip().lower()
+            if len(low) >= 3 and low not in forbidden_always:
+                forbidden_always.append(low)
+
         checked = 0
         for p in sorted(SKILL_ROOT.rglob("*")):
-            if not p.is_file() or any(part in {"__pycache__", ".git", ".browser"} for part in p.parts) or p.name == "test_cr.py":
+            if not p.is_file() or any(part in {"__pycache__", ".git", ".browser"} for part in p.parts):
                 continue
             rel = str(p.relative_to(SKILL_ROOT))
             if rel == "config/local.json":
@@ -163,6 +152,8 @@ class TestPortabilityAndEnvPaths(unittest.TestCase):
             txt_low = p.read_text(encoding="utf-8", errors="ignore").lower()
             for tok in forbidden_always:
                 self.assertNotIn(tok, txt_low, f"Forbidden hardcoded string '{tok}' in {rel}")
+            if rel == "tests/test_cr.py":
+                continue
             # Outside env_paths.py (which lists standard OS fallback conventions), forbid /var/www/, /tmp, or chrome binary hardcodes
             if rel != "scripts/env_paths.py":
                 self.assertNotIn("/var/www/", txt_low, f"Hardcoded /var/www/ found in {rel}")
@@ -1355,18 +1346,18 @@ class TestV23ReviewLifecycleAndGuards(unittest.TestCase):
 
         liquid_perf_hits = scan_extra_rules(
             {
-                "sections/jkt-collection-grid.liquid": [
-                    (20, "  jkt_loading: 'lazy',"),
+                "sections/theme-collection-grid.liquid": [
+                    (20, "  card_img_loading: 'lazy',"),
                     (21, "  assign card_loading = 'lazy'"),
-                    (22, "  jkt_loading: card_loading,"),
+                    (22, "  card_img_loading: card_loading,"),
                 ],
-                "sections/jkt-footer.liquid": [
-                    (7, "{{ 'jkt-footer.css' | asset_url | stylesheet_tag }}"),
-                    (8, "<noscript>{{ 'jkt-footer.css' | asset_url | stylesheet_tag }}</noscript>"),
+                "sections/theme-footer.liquid": [
+                    (7, "{{ 'theme-footer.css' | asset_url | stylesheet_tag }}"),
+                    (8, "<noscript>{{ 'theme-footer.css' | asset_url | stylesheet_tag }}</noscript>"),
                 ],
-                "snippets/jkt-cart-drawer.liquid": [
-                    (41, "<link rel='stylesheet' href='{{ \"jkt-cart-drawer.css\" | asset_url }}' media='all'>"),
-                    (42, "<link rel='stylesheet' href='{{ \"jkt-cart-drawer.css\" | asset_url }}' media='print' onload=\"this.media='all'\">"),
+                "snippets/theme-cart-drawer.liquid": [
+                    (41, "<link rel='stylesheet' href='{{ \"theme-cart-drawer.css\" | asset_url }}' media='all'>"),
+                    (42, "<link rel='stylesheet' href='{{ \"theme-cart-drawer.css\" | asset_url }}' media='print' onload=\"this.media='all'\">"),
                 ],
             },
             settings={"builtin_rule_packs": "auto"},
@@ -1378,7 +1369,7 @@ class TestV23ReviewLifecycleAndGuards(unittest.TestCase):
         )
         self.assertEqual(
             [(h["file"], h["line"]) for h in liquid_perf_hits if h["rule"] == "LIQUID_BLOCKING_CSS_IN_DEFERRED_UI"],
-            [("sections/jkt-footer.liquid", 7), ("snippets/jkt-cart-drawer.liquid", 41)],
+            [("sections/theme-footer.liquid", 7), ("snippets/theme-cart-drawer.liquid", 41)],
         )
 
         next_hits = scan_extra_rules(
@@ -2904,6 +2895,14 @@ class TestMultiAgentPortability(unittest.TestCase):
             text = doc.read_text(encoding="utf-8")
             for antigravity_only in ("quick_outline", "read_file", "batch_search", "apply_edits", "run_checks", "Model: inherit"):
                 self.assertNotIn(antigravity_only, text, f"Agent-specific token '{antigravity_only}' found in {doc.name}")
+
+    def test_status_exempt_markers_are_config_driven_without_hardcoding(self):
+        from clickup_bridge import _resolve_mr_dedicate_markers
+
+        self.assertEqual(_resolve_mr_dedicate_markers({}, {}), [])
+        with patch.dict(os.environ, {"CR_MR_DEDICATE_MARKERS": "[EXTERNAL_TRACKER], mirror-only"}, clear=False):
+            markers = _resolve_mr_dedicate_markers({"mr_dedicate_markers": ["[SYNC_EXEMPT]"]}, {})
+            self.assertEqual(markers, ["[sync_exempt]", "[external_tracker]", "mirror-only"])
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ Always apply **Section 0** regardless of tech stack (works for any platform — 
 ### 1. Shopify Online Store 2.0
 - **OOTB & Server-First Liquid**: Keep initial HTML/prices/variants in Liquid + lightweight progressive Web Components; use native Markets/Localization, Metaobjects/Metafields, `routes.*`, and `pages[handle].url` before hardcoding URLs or building custom JS mirrors.
 - **Lazy Fragments (`?section_id=`)**: Keep hidden modals/quick-views off initial DOM and fetch via Section Rendering API on demand.
-- **Theme Composition & Editor Lifecycle**: Prefer Theme Blocks (`blocks/`, `{% content_for 'blocks' %}`) over flat numbered settings for repeatable items; verify `"enabled_on"` / `"presets"`, `request.design_mode` placeholders, `shopify:section:*` / `shopify:block:select` cleanup, `| escape` on staff-editable text, and untouched Horizon/base vendor files.
+- **Theme Composition & Editor Lifecycle**: Prefer Theme Blocks (`blocks/`, `{% content_for 'blocks' %}`) over flat numbered settings for repeatable items; verify `"enabled_on"` / `"presets"`, `request.design_mode` placeholders, `shopify:section:*` / `shopify:block:select` cleanup, `| escape` on staff-editable text, and untouched base/vendor theme files.
 - **Above-the-Fold LCP & Media Discipline**: Render primary above-the-fold media (Hero slide #1, PLP page-1 first row, PDP image #1) with `loading="eager"` + `fetchpriority="high"` (and `preload: true` on the primary LCP `image_tag`); never eagerly download hidden hover/secondary images (`opacity: 0` inside the viewport — hydrate on hover/focus/tap), defer ambient hero video hydration until after load, and load below-the-fold footer or initially closed modal/drawer CSS asynchronously (`media="print" onload="this.media='all'"` + `<noscript>`).
 
 ### 2. Magento 2 / Adobe Commerce
@@ -40,7 +40,7 @@ Always apply **Section 0** regardless of tech stack (works for any platform — 
 
 ### 4. Modern Frontend / Headless (Next.js / React / Vue / TypeScript)
 - **Server vs Client Boundary**: Keep secrets, private SDKs, and heavy transforms on server routes/components; minimize `'use client'` boundaries; prefer native Web Platform APIs (see web.dev / `modern-web-guidance` if installed) over new packages; keep cache/revalidation tags synced with mutations.
-- **Timezone-Safe Inputs**: Parse and format `datetime-local` / date-range inputs using the app's canonical business timezone (e.g. `+07:00` / `Asia/Ho_Chi_Minh`) rather than the browser's local timezone so admin edits match server history tables.
+- **Timezone-Safe Inputs**: Parse and format `datetime-local` / date-range inputs using the app's configured canonical business timezone (e.g. an explicit IANA timezone such as `UTC` or the tenant's business timezone) rather than the browser's local timezone so admin edits match server history tables.
 
 ### 5. Backend APIs / Laravel / Python / Databases
 - **Queries, Migrations & Boundaries**: Eager-load relations against N+1, index new filter/sort columns, paginate lists, push slow external I/O to queues, use expand-and-contract zero-downtime migrations, centralize AuthZ in framework Policies/Middleware, wrap multi-step writes in transactions, and require idempotency keys on retries/webhooks.
