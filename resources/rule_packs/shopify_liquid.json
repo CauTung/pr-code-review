@@ -1,6 +1,6 @@
 {
   "name": "shopify_liquid",
-  "description": "Generic Shopify OS 2.0 / Liquid escaping and locale-safe URL warnings",
+  "description": "Generic Shopify OS 2.0 / Liquid escaping, locale-safe URL, LCP media, and render-blocking CSS warnings",
   "stack_match": ["Shopify OS 2.0"],
   "generated_artifact_patterns": [],
   "rules": [
@@ -23,6 +23,20 @@
       "path_glob": ["*.liquid"],
       "pattern": "\\{\\{\\s*[a-z_]+\\.[a-z_]+\\.value\\s*\\}\\}(?!.*\\|\\s*(?:escape|newline_to_br|metafield_tag|image_url|asset_url))",
       "message": "Plain-text metaobject `.value` rendered without `| escape`; verify whether HTML/XSS escaping is needed.",
+      "severity": "WARN"
+    },
+    {
+      "id": "LIQUID_ABOVE_FOLD_LAZY_IMAGE",
+      "path_glob": ["*collection*grid*.liquid", "*main-collection*.liquid", "*hero*.liquid", "*main-product*.liquid", "*product-media*.liquid"],
+      "pattern": "^(?!.*\\bassign\\b).*(?:\\b[a-z0-9_]*loading\\s*:\\s*['\"]lazy['\"]|\\bloading\\s*=\\s*['\"]lazy['\"])",
+      "message": "Hardcoded `loading='lazy'` in a hero, collection grid, or main product media template; verify above-the-fold LCP image(s) (first hero slide, page-1 first row, primary PDP image) use `eager` + `fetchpriority='high'`.",
+      "severity": "WARN"
+    },
+    {
+      "id": "LIQUID_BLOCKING_CSS_IN_DEFERRED_UI",
+      "path_glob": ["*footer*.liquid", "*drawer*.liquid", "*modal*.liquid", "*overlay*.liquid", "*popup*.liquid"],
+      "pattern": "^(?!.*<noscript\\b)(?!.*(?<![.\\w])media\\s*=\\s*['\"]print['\"]).*(?:\\|\\s*stylesheet_tag\\b|<link\\b[^>]*rel\\s*=\\s*['\"]stylesheet['\"][^>]*(?<![.\\w])media\\s*=\\s*['\"]all['\"])",
+      "message": "Render-blocking stylesheet loaded in a below-the-fold footer or initially closed modal/drawer/overlay; prefer async loading (`media='print' onload=\"this.media='all'\"`) with a `<noscript>` fallback.",
       "severity": "WARN"
     }
   ]
