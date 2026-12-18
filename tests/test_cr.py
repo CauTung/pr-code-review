@@ -78,6 +78,7 @@ from findings import (
     parse_findings,
     recurring_categories,
     render_gitlab_markdown,
+    render_resource_template,
     select_adversarial_probes,
     validate_findings,
 )
@@ -1409,14 +1410,16 @@ class TestV23ReviewLifecycleAndGuards(unittest.TestCase):
     def test_resource_templates_loaded_as_ssot(self):
         expected = {
             "findings.md",
-            "gitlab_review.md",
-            "gitlab_re_review.md",
-            "gitlab_approved.md",
-            "clickup_review_status.md",
-            "clickup_merged.md",
-            "clickup_pm_et.md",
+            "pr_review.md",
+            "pr_re_review.md",
+            "pr_approved.md",
+            "tracker_review_status.md",
+            "tracker_merged.md",
+            "tracker_pm_et.md",
         }
         self.assertEqual({p.name for p in TEMPLATES_DIR.glob("*.md")}, expected)
+        # Legacy aliases resolve cleanly as well
+        self.assertIn("Verdict:", render_resource_template("gitlab_review.md", {"checks_summary": "lint"}))
 
         cfg = {
             "clickup": {

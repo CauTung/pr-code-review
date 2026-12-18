@@ -658,9 +658,20 @@ def recurring_categories(
     return {c: sorted(m) for c, m in sorted(cat_to_mrs.items()) if len(m) >= threshold}
 
 
+_LEGACY_TEMPLATE_ALIASES = {
+    "gitlab_review.md": "pr_review.md",
+    "gitlab_re_review.md": "pr_re_review.md",
+    "gitlab_approved.md": "pr_approved.md",
+    "clickup_review_status.md": "tracker_review_status.md",
+    "clickup_merged.md": "tracker_merged.md",
+    "clickup_pm_et.md": "tracker_pm_et.md",
+}
+
+
 def render_resource_template(template_name: str, values: Dict[str, str]) -> str:
     """Load a Markdown template from `resources/templates/` and substitute `{key}` tokens safely."""
-    tpl_path = TEMPLATES_DIR / template_name
+    resolved_name = _LEGACY_TEMPLATE_ALIASES.get(template_name, template_name)
+    tpl_path = TEMPLATES_DIR / resolved_name
     if not tpl_path.is_file():
         raise FileNotFoundError(f"Resource template not found: {tpl_path}")
     text = tpl_path.read_text(encoding="utf-8")

@@ -7,6 +7,7 @@
   - Added `.codex/` to `BLACKLIST_PREFIXES` in [`scripts/worktree_verify.py`](scripts/worktree_verify.py) and expanded instruction-file discovery (`AGENTS.override.md`, `.claude/CLAUDE.md`, `GEMINI.md`, `.gemini/GEMINI.md`) in [`scripts/repo_resolver.py`](scripts/repo_resolver.py) and [`scripts/clickup_bridge.py`](scripts/clickup_bridge.py).
   - Replaced Antigravity-only tool directives in [`SKILL.md`](SKILL.md) and `references/*.md` with agent-agnostic workflow phrasing, and documented Gemini (default), Claude Code, and Codex CLI installation in [`README.md`](README.md).
   - Removed all remaining personal, author-handle, timezone-specific, and client/project strings across `LICENSE`, `README.md`, `references/`, `scripts/clickup_bridge.py`, and `tests/test_cr.py` (making status-exempt markers 100% config/env-driven).
+  - Renamed draft templates in `resources/templates/` to platform-agnostic names (`pr_review.md`, `pr_re_review.md`, `pr_approved.md`, `tracker_review_status.md`, `tracker_merged.md`, `tracker_pm_et.md`) with legacy-name fallback in `render_resource_template()`.
 
 ## `v2.6.1` — `2026-12-16`
 

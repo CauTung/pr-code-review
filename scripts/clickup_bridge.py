@@ -476,7 +476,7 @@ def scaffold_changelog_draft(
             content = render_gitlab_markdown(doc, target_branch=target_branch, round_num=1)
         else:
             content = render_resource_template(
-                "gitlab_review.md",
+                "pr_review.md",
                 {"checks_summary": checks_summary or "quality gate, merge check"},
             )
     elif kind == "review-status":
@@ -507,7 +507,7 @@ def scaffold_changelog_draft(
         if notes_lines:
             extra_block = "\n\nLưu ý cần theo dõi:\n" + "\n".join(f"- {n}" for n in notes_lines)
         content = render_resource_template(
-            "clickup_review_status.md",
+            "tracker_review_status.md",
             {
                 "dev_handle": dev_sal["handle"],
                 "verdict": v_str,
@@ -525,7 +525,7 @@ def scaffold_changelog_draft(
             content = render_gitlab_markdown(doc, target_branch=target_branch, round_num=r_num)
         else:
             content = render_resource_template(
-                "gitlab_re_review.md",
+                "pr_re_review.md",
                 {
                     "round_num": str(r_num),
                     "short_sha": short_sha or "HEAD",
@@ -544,7 +544,7 @@ def scaffold_changelog_draft(
             if notes_lines:
                 notes_block = "\n\n**Pre-release / Deployment Notes:**\n" + "\n".join(f"- {n}" for n in notes_lines)
             content = render_resource_template(
-                "gitlab_approved.md",
+                "pr_approved.md",
                 {
                     "verdict": v_str,
                     "runtime_note": rt_str,
@@ -591,7 +591,7 @@ def scaffold_changelog_draft(
         if extra_notes:
             extra_block = "\n\nLưu ý cần theo dõi:\n" + "\n".join(f"- {n}" for n in extra_notes)
         content = render_resource_template(
-            "clickup_merged.md",
+            "tracker_merged.md",
             {
                 "dev_handle": dev_sal["handle"],
                 "verdict": v_str,
@@ -610,7 +610,7 @@ def scaffold_changelog_draft(
         hrs = extra_hours or "1.5h"
         reasons = "\n".join(f"  - {s}" for s in (scope_lines or ["Bổ sung hạng mục theo spec/SOW chưa có trong bản thiết kế ban đầu (không bao gồm thời gian fix bug của dev)."]))
         content = render_resource_template(
-            "clickup_pm_et.md",
+            "tracker_pm_et.md",
             {
                 "pm_tag": pm_sal["name_tag"],
                 "pm_self": p_self,

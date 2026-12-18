@@ -15,12 +15,12 @@ resources/
 │   └── seo_geo.json
 ├── templates/                # SSOT draft templates loaded by findings.py & clickup_bridge.py
 │   ├── findings.md
-│   ├── gitlab_review.md
-│   ├── gitlab_re_review.md
-│   ├── gitlab_approved.md
-│   ├── clickup_review_status.md
-│   ├── clickup_merged.md
-│   └── clickup_pm_et.md
+│   ├── pr_review.md
+│   ├── pr_re_review.md
+│   ├── pr_approved.md
+│   ├── tracker_review_status.md
+│   ├── tracker_merged.md
+│   └── tracker_pm_et.md
 └── data/
     └── adversarial_probes.json # Bypass/edge-case prompts surfaced on matching risk surfaces
 ```
