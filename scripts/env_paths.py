@@ -9,9 +9,11 @@ dynamically on ANY machine (Linux / macOS / Windows) with ZERO hardcoded usernam
 Resolution priority (highest first):
 1. Explicit CLI arguments
 2. Environment variables (`CR_WORKSPACES_ROOTS` / `CR_WORKSPACES_ROOT`, `TASK_SYNC_ROOT`, `CR_PROCESS_TASK_ROOT`,
-   `CR_CREDENTIALS_DIR`, `CR_DEFAULT_GITLAB_URL` / `CR_GITLAB_URL`, `CHROME_BIN`, `CR_FORBIDDEN_IDENTITY_TERMS`)
+   `CR_CREDENTIALS_DIR`, `CR_BROWSER_PROFILE_DIR`, `CR_DEFAULT_GITLAB_URL` / `CR_GITLAB_URL`, `CHROME_BIN`,
+   `CR_FORBIDDEN_IDENTITY_TERMS`)
 3. Machine-local untracked `config/local.json` (copy from `config/local.example.json`)
-4. Automatic relative discovery (sibling skills, `task-sync-tool/config.json`, `Path.cwd()` parent)
+4. Automatic relative discovery (Gemini default, plus Claude Code / Codex CLI / `.agents` skill dirs,
+   `task-sync-tool/config.json`, and `Path.cwd()` parent)
 """
 
 from __future__ import annotations
@@ -48,14 +50,32 @@ def _expand(p: str) -> Optional[Path]:
 
 
 def resolve_process_task_root() -> Optional[Path]:
-    """Locate sibling/installed `process-task` skill dynamically without hardcoded user paths."""
+    """Locate sibling/installed `process-task` skill across Gemini (default), Claude Code, Codex, and `.agents`."""
     cfg = load_local_config()
+    home = Path.home()
+    cwd = Path.cwd()
+    claude_cfg = _expand(os.environ.get("CLAUDE_CONFIG_DIR", ""))
+    codex_home = _expand(os.environ.get("CODEX_HOME", ""))
     candidates: List[Optional[Path]] = [
         _expand(os.environ.get("CR_PROCESS_TASK_ROOT", "")),
         _expand(str(cfg.get("process_task_root") or "")),
         SKILL_ROOT.parent / "process-task",
-        Path.home() / ".gemini" / "config" / "skills" / "process-task",
-        Path.home() / ".agents" / "skills" / "process-task",
+        # Gemini / Antigravity default locations
+        home / ".gemini" / "config" / "skills" / "process-task",
+        home / ".gemini" / "skills" / "process-task",
+        # Claude Code locations
+        (claude_cfg / "skills" / "process-task") if claude_cfg else None,
+        home / ".claude" / "skills" / "process-task",
+        # OpenAI Codex CLI & cross-agent `.agents` locations
+        (codex_home / "skills" / "process-task") if codex_home else None,
+        home / ".codex" / "skills" / "process-task",
+        home / ".agents" / "skills" / "process-task",
+        home / ".config" / "agents" / "skills" / "process-task",
+        # Project-local skill folders
+        cwd / ".gemini" / "skills" / "process-task",
+        cwd / ".claude" / "skills" / "process-task",
+        cwd / ".codex" / "skills" / "process-task",
+        cwd / ".agents" / "skills" / "process-task",
     ]
     for c in candidates:
         if c and c.is_dir() and (c / "scripts").is_dir():
@@ -527,4 +547,41 @@ def resolve_system_chrome_user_data_dir() -> Optional[Path]:
 
 
 def resolve_review_chrome_profile_dir() -> Path:
-    return Path.home() / ".gemini" / "browser-profiles" / "pr-code-review"
+    """
+    Resolve dedicated headless-CDP Chrome profile directory.
+    Priority: `CR_BROWSER_PROFILE_DIR` -> `config/local.json` (`browser_profile_dir`)
+    -> existing or Gemini default (`~/.gemini/browser-profiles/pr-code-review`)
+    -> agent-neutral `~/.config/pr-code-review/browser-profile` when running under Claude/Codex without `~/.gemini`.
+    """
+    env_dir = _expand(os.environ.get("CR_BROWSER_PROFILE_DIR", ""))
+    if env_dir:
+        return env_dir
+
+    cfg = load_local_config()
+    cfg_dir = _expand(str(cfg.get("browser_profile_dir") or ""))
+    if cfg_dir:
+        return cfg_dir
+
+    home = Path.home()
+    gemini_root = home / ".gemini"
+    gemini_profile = gemini_root / "browser-profiles" / "pr-code-review"
+    if gemini_profile.exists() or gemini_root.is_dir():
+        return gemini_profile
+
+    running_other_agent = any(
+        os.environ.get(k)
+        for k in (
+            "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "CODEX_SANDBOX",
+            "CODEX_THREAD_ID",
+        )
+    ) or (home / ".claude").is_dir() or (home / ".codex").is_dir()
+    if running_other_agent:
+        xdg_cfg = _expand(os.environ.get("XDG_CONFIG_HOME", ""))
+        base_cfg = xdg_cfg if xdg_cfg else (home / ".config")
+        return base_cfg / "pr-code-review" / "browser-profile"
+
+    return gemini_profile

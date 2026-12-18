@@ -419,7 +419,16 @@ def discover_project_context_files(repo_dir: Path, hints: Optional[List[str]] = 
         search_bases.append(repo_dir.parent)
 
     for base in search_bases:
-        for candidate in ("AGENTS.md", "CLAUDE.md", ".gemini.md", "docs/AGENTS.md"):
+        for candidate in (
+            "AGENTS.md",
+            "AGENTS.override.md",
+            "CLAUDE.md",
+            ".claude/CLAUDE.md",
+            "GEMINI.md",
+            ".gemini.md",
+            ".gemini/GEMINI.md",
+            "docs/AGENTS.md",
+        ):
             p = base / candidate
             if p.is_file():
                 resolved = str(p.resolve())

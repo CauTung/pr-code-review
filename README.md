@@ -14,14 +14,17 @@ Portable, stack-agnostic Senior Tech Lead PR/MR code review & merge skill powere
    ```bash
    git clone git@github.com:CauTung/pr-code-review.git
    ```
-2. Link or register the skill directory:
-   - **Linux / macOS symlink**: `ln -s <path-to-repo>/pr-code-review ~/.gemini/config/skills/pr-code-review`
-   - **Windows (PowerShell)**: `New-Item -ItemType SymbolicLink -Path "$env:USERPROFILE\.gemini\config\skills\pr-code-review" -Target "<path-to-repo>\pr-code-review"`
+2. Link or register the skill directory for your agent:
+   - **Gemini / Antigravity *(Default)***:
+     - **Linux / macOS**: `ln -s <path-to-repo>/pr-code-review ~/.gemini/config/skills/pr-code-review`
+     - **Windows (PowerShell)**: `New-Item -ItemType SymbolicLink -Path "$env:USERPROFILE\.gemini\config\skills\pr-code-review" -Target "<path-to-repo>\pr-code-review"`
+   - **Claude Code**: `ln -s <path-to-repo>/pr-code-review ~/.claude/skills/pr-code-review` *(or project-local `.claude/skills/pr-code-review`)*
+   - **OpenAI Codex CLI**: `ln -s <path-to-repo>/pr-code-review ~/.codex/skills/pr-code-review` *(or `~/.agents/skills/pr-code-review`)*
    - **Declarative workspace discovery**: Register its path in `.agents/skills.json`.
 
 ## Machine Config & Auth (1-Time Setup)
 
-1. *(Optional)* Copy `config/local.example.json` to gitignored `config/local.json` (or set `CR_WORKSPACES_ROOTS` / `CR_WORKSPACES_ROOT`, `TASK_SYNC_ROOT`, `CR_CREDENTIALS_DIR`, `CR_DEFAULT_GITLAB_URL` / `CR_GITLAB_URL`), and optionally add `.cr.json` or `tasks/review-policy.json` in a repository/workspace for strict security profiles and targeted gates.
+1. *(Optional)* Copy `config/local.example.json` to gitignored `config/local.json` (or set `CR_WORKSPACES_ROOTS` / `CR_WORKSPACES_ROOT`, `TASK_SYNC_ROOT`, `CR_CREDENTIALS_DIR`, `CR_BROWSER_PROFILE_DIR`, `CR_DEFAULT_GITLAB_URL` / `CR_GITLAB_URL`), and optionally add `.cr.json` or `tasks/review-policy.json` in a repository/workspace for strict security profiles and targeted gates. Dedicated CDP Chrome profiles default to `~/.gemini/browser-profiles/pr-code-review` (or `~/.config/pr-code-review/browser-profile` when running under Claude/Codex without `~/.gemini`).
 2. Authenticate GitLab once via Chrome sync or dedicated Chromium profile:
    ```bash
    python3 scripts/cr.py gitlab-sync-chrome

@@ -6,7 +6,8 @@ Dual-Transport Architecture:
 1. Direct GitLab REST API v4 (`PRIVATE-TOKEN`) if `GITLAB_TOKEN` env var or
    `<credentials_dir>/gitlab/*` exists (0 Chrome overhead).
 2. Headless Chrome Raw WebSocket CDP (zero pip/npm dependencies) reusing a dedicated
-   persistent browser profile (`~/.gemini/browser-profiles/pr-code-review`) to issue
+   persistent browser profile (Gemini default `~/.gemini/browser-profiles/pr-code-review`,
+   or `~/.config/pr-code-review/browser-profile` / `CR_BROWSER_PROFILE_DIR` outside Gemini) to issue
    batched authenticated same-origin `/api/v4/...` requests using `_gitlab_session` + `X-CSRF-Token`.
 
 Enforces:

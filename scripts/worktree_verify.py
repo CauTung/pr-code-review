@@ -56,6 +56,7 @@ BLACKLIST_PREFIXES = (
     ".gemini/",
     ".ai/",
     ".claude/",
+    ".codex/",
     ".agents/",
     ".browser/",
 )
@@ -271,7 +272,7 @@ def resolve_node_bin_dir(worktree_dir: Path) -> Optional[Path]:
     return candidates[0][1]
 
 IDENTITY_ALLOWED_FILES_RE = re.compile(
-    r"(?:^|/)(?:commitlint\.config\.[a-z]+|AGENTS\.md|CLAUDE\.md|README\.md|\.github/.*|\.gitlab-ci\.yml|package\.json|composer\.json)$",
+    r"(?:^|/)(?:commitlint\.config\.[a-z]+|AGENTS\.md|CLAUDE\.md|GEMINI\.md|\.gemini\.md|README\.md|\.github/.*|\.gitlab-ci\.yml|package\.json|composer\.json)$",
     re.IGNORECASE,
 )
 

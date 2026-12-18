@@ -4,6 +4,7 @@
   "process_task_root": "",
   "credentials_dir": "",
   "default_gitlab_url": "",
+  "browser_profile_dir": "",
   "chrome_source_profile": "",
   "forbidden_identity_terms": [],
   "review": {

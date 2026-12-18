@@ -39,7 +39,7 @@ Always apply **Section 0** regardless of tech stack (works for any platform — 
 - **Front-Matter & Native APIs**: Scope template YAML Front-Matter tightly and use `@bigcommerce/stencil-utils` / paginated Storefront GraphQL over DOM scraping; prefer `{{var}}` over raw `{{{var}}}` and preserve `{{{region name="..."}}}` hooks.
 
 ### 4. Modern Frontend / Headless (Next.js / React / Vue / TypeScript)
-- **Server vs Client Boundary**: Keep secrets, private SDKs, and heavy transforms on server routes/components; minimize `'use client'` boundaries; prefer native Web Platform APIs (`modern-web-guidance`) over new packages; keep cache/revalidation tags synced with mutations.
+- **Server vs Client Boundary**: Keep secrets, private SDKs, and heavy transforms on server routes/components; minimize `'use client'` boundaries; prefer native Web Platform APIs (see web.dev / `modern-web-guidance` if installed) over new packages; keep cache/revalidation tags synced with mutations.
 - **Timezone-Safe Inputs**: Parse and format `datetime-local` / date-range inputs using the app's canonical business timezone (e.g. `+07:00` / `Asia/Ho_Chi_Minh`) rather than the browser's local timezone so admin edits match server history tables.
 
 ### 5. Backend APIs / Laravel / Python / Databases

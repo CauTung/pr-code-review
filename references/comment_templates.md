@@ -10,7 +10,7 @@ All templates (A–E) and commenting channels (**GitLab**, **ClickUp**, **Both**
 - **Verdict-First Line 1**: Every comment MUST open (after any `@mention`) with `Verdict: REQUEST CHANGES | APPROVED | APPROVED WITH FOLLOW-UPS | BLOCKED`. Workflow KPI status moves below the verdict (`Workflow status: ...`).
 - **Single Language Per Round**: Resolve `review.comment_language` once per round and apply it consistently to both canonical findings and channel drafts.
 - **4-Line Finding Shape (MR / PR Comments)**: Concise and actionable — line 1 `**[F<n>] <Title — impact>**` (`path/to/file:line`), line 2 failure scenario (1 line), line 3 `**Fix**:` direction + repo helper to reuse. No paragraph > 3 lines.
-- **ClickUp Comments**: Follow `/task-sync` governance — native `@mention`, Vietnamese pronouns from `task-sync-tool/config.json -> clickup.member_salutations`, **zero** local filesystem paths, and **zero** emojis in ET/status notes.
+- **ClickUp Comments**: Follow `task-sync` governance (when configured) — native `@mention`, Vietnamese pronouns from `task-sync-tool/config.json -> clickup.member_salutations`, **zero** local filesystem paths, and **zero** emojis in ET/status notes.
 
 ---
 

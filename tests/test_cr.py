@@ -62,6 +62,7 @@ from env_paths import (
     resolve_default_gitlab_origin,
     resolve_forbidden_identity_terms,
     resolve_process_task_root,
+    resolve_review_chrome_profile_dir,
     resolve_review_settings,
     resolve_workspaces_roots,
 )
@@ -2787,6 +2788,122 @@ class TestV261AsyncAndPerfHardening(unittest.TestCase):
                 self.assertEqual(mock_run.call_args[0][0][0], "taskkill")
         finally:
             shutil.rmtree(tmp_prof, ignore_errors=True)
+
+
+class TestMultiAgentPortability(unittest.TestCase):
+    def test_chrome_profile_dir_defaults_gemini_and_supports_claude_codex(self):
+        tmp_home = Path(tempfile.mkdtemp(prefix="cr-agent-home-"))
+        try:
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k
+                not in (
+                    "CR_BROWSER_PROFILE_DIR",
+                    "CLAUDECODE",
+                    "CLAUDE_CODE_ENTRYPOINT",
+                    "CLAUDE_CONFIG_DIR",
+                    "CODEX_HOME",
+                    "CODEX_SANDBOX",
+                    "CODEX_THREAD_ID",
+                    "XDG_CONFIG_HOME",
+                )
+            }
+            with patch.dict(os.environ, clean_env, clear=True), patch(
+                "env_paths.Path.home", return_value=tmp_home
+            ), patch("env_paths.load_local_config", return_value={}):
+                # Fresh machine without agent env -> Gemini default
+                self.assertEqual(
+                    resolve_review_chrome_profile_dir(),
+                    tmp_home / ".gemini" / "browser-profiles" / "pr-code-review",
+                )
+
+                # Claude/Codex without ~/.gemini -> ~/.config/pr-code-review/browser-profile
+                with patch.dict(os.environ, {"CLAUDECODE": "1"}, clear=False):
+                    self.assertEqual(
+                        resolve_review_chrome_profile_dir(),
+                        tmp_home / ".config" / "pr-code-review" / "browser-profile",
+                    )
+
+                with patch.dict(os.environ, {"CODEX_HOME": str(tmp_home / ".codex")}, clear=False):
+                    self.assertEqual(
+                        resolve_review_chrome_profile_dir(),
+                        tmp_home / ".config" / "pr-code-review" / "browser-profile",
+                    )
+
+                # Existing Gemini profile is reused even under Claude/Codex
+                (tmp_home / ".gemini" / "browser-profiles" / "pr-code-review").mkdir(parents=True)
+                with patch.dict(os.environ, {"CLAUDECODE": "1"}, clear=False):
+                    self.assertEqual(
+                        resolve_review_chrome_profile_dir(),
+                        tmp_home / ".gemini" / "browser-profiles" / "pr-code-review",
+                    )
+
+                # Explicit config/env override wins
+                custom = tmp_home / "custom-prof"
+                with patch("env_paths.load_local_config", return_value={"browser_profile_dir": str(custom)}):
+                    self.assertEqual(resolve_review_chrome_profile_dir(), custom)
+                env_custom = tmp_home / "env-prof"
+                with patch.dict(os.environ, {"CR_BROWSER_PROFILE_DIR": str(env_custom)}, clear=False):
+                    self.assertEqual(resolve_review_chrome_profile_dir(), env_custom)
+        finally:
+            shutil.rmtree(tmp_home, ignore_errors=True)
+
+    def test_process_task_discovery_across_gemini_claude_codex(self):
+        tmp_home = Path(tempfile.mkdtemp(prefix="cr-agent-pt-"))
+        try:
+            claude_pt = tmp_home / ".claude" / "skills" / "process-task"
+            (claude_pt / "scripts").mkdir(parents=True)
+            codex_pt = tmp_home / ".codex" / "skills" / "process-task"
+            (codex_pt / "scripts").mkdir(parents=True)
+
+            # When sibling SKILL_ROOT.parent/process-task doesn't exist, discover Claude/Codex/Gemini
+            fake_skill_root = tmp_home / "isolated-skills" / "pr-code-review"
+            fake_skill_root.mkdir(parents=True)
+            with patch("env_paths.SKILL_ROOT", fake_skill_root), patch(
+                "env_paths.Path.home", return_value=tmp_home
+            ), patch("env_paths.Path.cwd", return_value=tmp_home), patch(
+                "env_paths.load_local_config", return_value={}
+            ), patch.dict(
+                os.environ,
+                {"CR_PROCESS_TASK_ROOT": "", "CLAUDE_CONFIG_DIR": "", "CODEX_HOME": ""},
+                clear=False,
+            ):
+                self.assertEqual(resolve_process_task_root(), claude_pt.resolve())
+
+                # Gemini default takes priority when present
+                gemini_pt = tmp_home / ".gemini" / "config" / "skills" / "process-task"
+                (gemini_pt / "scripts").mkdir(parents=True)
+                self.assertEqual(resolve_process_task_root(), gemini_pt.resolve())
+        finally:
+            shutil.rmtree(tmp_home, ignore_errors=True)
+
+    def test_multi_agent_instruction_files_codex_blacklist_and_prompt_neutrality(self):
+        tmp_repo = Path(tempfile.mkdtemp(prefix="cr-agent-repo-"))
+        try:
+            subprocess.run(["git", "init", "-b", "main"], cwd=tmp_repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "qa.test@example.com"], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "config", "user.name", "QA Tester"], cwd=tmp_repo, check=True)
+            (tmp_repo / "AGENTS.override.md").write_text("Override rules", encoding="utf-8")
+            (tmp_repo / "GEMINI.md").write_text("Gemini rules", encoding="utf-8")
+            (tmp_repo / ".claude").mkdir()
+            (tmp_repo / ".claude" / "CLAUDE.md").write_text("Claude rules", encoding="utf-8")
+            ctx = discover_project_context_files(tmp_repo)
+            names = {Path(p).name for p in ctx["instruction_files"]}  # type: ignore[arg-type]
+            self.assertTrue({"AGENTS.override.md", "GEMINI.md", "CLAUDE.md"}.issubset(names))
+
+            subprocess.run(["git", "add", "."], cwd=tmp_repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_repo, check=True, capture_output=True)
+            hyg = scan_hygiene_and_secrets(tmp_repo, "HEAD", "HEAD", [{"path": ".codex/config.toml", "status": "A"}])
+            self.assertIn(".codex/config.toml", hyg["blacklist_violations"])
+        finally:
+            shutil.rmtree(tmp_repo, ignore_errors=True)
+
+        # Ensure SKILL.md and references avoid Antigravity-only tool directives
+        for doc in [SKILL_ROOT / "SKILL.md", *sorted((SKILL_ROOT / "references").glob("*.md"))]:
+            text = doc.read_text(encoding="utf-8")
+            for antigravity_only in ("quick_outline", "read_file", "batch_search", "apply_edits", "run_checks", "Model: inherit"):
+                self.assertNotIn(antigravity_only, text, f"Agent-specific token '{antigravity_only}' found in {doc.name}")
 
 
 if __name__ == "__main__":

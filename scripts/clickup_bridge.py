@@ -325,9 +325,13 @@ def inspect_clickup_task(
     est_h = round(est_ms / 3_600_000, 2) if isinstance(est_ms, (int, float)) and est_ms else 0.0
     spent_h = round(spent_ms / 3_600_000, 2) if isinstance(spent_ms, (int, float)) and spent_ms else 0.0
 
-    agents_text = ""
-    if repo_dir and (repo_dir / "AGENTS.md").is_file():
-        agents_text = (repo_dir / "AGENTS.md").read_text(encoding="utf-8", errors="ignore")
+    agents_text_parts: List[str] = []
+    if repo_dir:
+        for doc_name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".gemini.md"):
+            doc_path = repo_dir / doc_name
+            if doc_path.is_file():
+                agents_text_parts.append(doc_path.read_text(encoding="utf-8", errors="ignore"))
+    agents_text = "\n".join(agents_text_parts)
     review_cfg = resolve_review_settings(repo_dir)
     dedicate_markers = _resolve_mr_dedicate_markers(review_cfg, cfg)
     dedicate_blob = f"{summary}\n{ticket_md}\n{agents_text}".lower()

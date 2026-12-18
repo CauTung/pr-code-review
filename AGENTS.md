@@ -42,4 +42,4 @@ All tests in [tests/test_cr.py](tests/test_cr.py) must pass without skipped asse
 
 - **Default branch:** `main`.
 - **Commit style:** Use Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`, `test:`).
-- **Never commit:** `config/local.json`, `__pycache__/`, `*.pyc`, `.browser/`, `.env`, `.env.*`, `tasks/`, `.gemini/`, `.ai/`, or `scratch/`.
+- **Never commit:** `config/local.json`, `__pycache__/`, `*.pyc`, `.browser/`, `.env`, `.env.*`, `tasks/`, `.gemini/`, `.claude/`, `.codex/`, `.ai/`, or `scratch/`.
