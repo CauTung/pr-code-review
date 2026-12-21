@@ -507,10 +507,16 @@ class TestDiffRiskAudit(unittest.TestCase):
                 ["git", "rev-parse", "HEAD"], cwd=tmp_repo, check=True, capture_output=True, text=True
             ).stdout.strip()
 
+            pt_root = resolve_process_task_root()
+            expected_engine = (
+                "process-task/audit_diff_quality.py"
+                if pt_root and (pt_root / "scripts" / "security" / "audit_diff_quality.py").is_file()
+                else "standalone-fallback"
+            )
             receipt = run_worktree_verification(repo_dir=tmp_repo, head_sha=bad_sha, base_ref="main", iid=9)
             self.assertFalse(receipt["overall_pass"])
             self.assertFalse(receipt["diff_risk_scan"]["passed"])
-            self.assertEqual(receipt["diff_risk_scan"]["engine"], "process-task/audit_diff_quality.py")
+            self.assertEqual(receipt["diff_risk_scan"]["engine"], expected_engine)
             self.assertEqual(receipt["diff_risk_scan"]["critical_count"], 1)
             self.assertEqual(receipt["diff_risk_scan"]["findings"][0]["rule"], "SQL_INTERPOLATION")
             self.assertFalse(any(f["file"] == "legacy.js" for f in receipt["diff_risk_scan"]["findings"]))
