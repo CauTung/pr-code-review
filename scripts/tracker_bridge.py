@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ClickUp Governance Bridge (`scripts/clickup_bridge.py`).
+Tracker Governance Bridge (`scripts/tracker_bridge.py`) — ClickUp/task-sync default with standalone .cr/ fallback.
 
 Portable bridge to `task_sync.py` (resolved dynamically via `env_paths.py`):
 - Syncs & locates exact `tasks/<TASK_ID>/` folder across any configured workspace root
@@ -883,3 +883,10 @@ def post_clickup_update(
         "comment_file": str(Path(comment_file).resolve()),
         "output": output[-1200:],
     }
+
+
+# Provider-agnostic aliases
+sync_tracker_task = sync_clickup_task
+inspect_tracker_task = inspect_clickup_task
+validate_tracker_draft = validate_clickup_draft
+post_tracker_update = post_clickup_update

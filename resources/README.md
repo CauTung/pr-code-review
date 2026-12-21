@@ -20,7 +20,7 @@ resources/
 │   ├── containers_ci.json
 │   ├── database_migrations.json
 │   └── seo_geo.json
-├── templates/                # SSOT draft templates loaded by findings.py & clickup_bridge.py
+├── templates/                # SSOT draft templates loaded by findings.py & tracker_bridge.py
 │   ├── findings.md
 │   ├── pr_review.md
 │   ├── pr_re_review.md
@@ -33,5 +33,5 @@ resources/
 ```
 
 - **`rule_packs/*.json`**: Auto-loaded by `Detected Stack` (or selected explicitly / disabled via `config/local.json -> review.builtin_rule_packs`).
-- **`templates/*.md`**: Single Source of Truth for `cr.py clickup-draft` and canonical `findings.md` scaffolding.
+- **`templates/*.md`**: Single Source of Truth for `cr.py draft` / `cr.py tracker-draft` (alias: `clickup-draft`) and canonical `findings.md` scaffolding.
 - **`data/adversarial_probes.json`**: Curated probe inputs surfaced in `cr.py review` / `verify` output when the diff modifies security- or concurrency-sensitive surfaces.

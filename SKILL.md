@@ -12,7 +12,7 @@ Portable, stack-agnostic Senior Tech Lead Code Review workflow powered by [`scri
 
 <HARD-GATE>
 
-1. **Human Gate Before External Side Effects**: Present the verdict, trade-offs, findings, and target channel (`GitLab` | `ClickUp` | `Both` | `None`), then **STOP** until explicit user approval before posting comments, merging, or editing `tasks/CONSTRAINTS.md`.
+1. **Human Gate Before External Side Effects**: Present the verdict, trade-offs, findings, and target channel (`PR`/`GitLab` | `Tracker`/`ClickUp` | `Both` | `None`), then **STOP** until explicit user approval before posting comments, merging, or editing `tasks/CONSTRAINTS.md`.
 2. **SHA Lock & Source Branch Preservation**: Reviewer merges via `$CR ship --expect-sha <VERIFIED_SHA>` keeping the source branch by default; if merging is delegated to the dev, state the verified SHA and keep-branch requirement in the review comment and run `$CR verify-merge` before posting final status.
 3. **Dirty Working Tree Protection**: Do not run `git checkout` over a dirty working tree.
 4. **Secret Hygiene**: Do not echo credentials or tokens in shell commands (pass via env or credentials files); `cr.py` masks token-like strings in printed output and `.probes/*.json`.
@@ -56,7 +56,7 @@ $CR diff <MR_OR_PR_URL_OR_REF> [--since-sha PREV_SHA] [--max-lines 300] [--files
 $CR audit [--repo DIR] [--critical-paths] [--paths p1 ...] [--run-gates] [--dep-audit] [--task ID] [--json]
 
 # 2. PR / MR Actions (GitLab default; supports GitHub & Bitbucket too)
-$CR gitlab-sync-chrome | $CR gitlab-login [--url https://...]
+$CR pr-sync-chrome | $CR pr-login [--url https://...]  # aliases: gitlab-sync-chrome, gitlab-login
 $CR pr-inspect <PR_OR_MR_URL>          # alias: gitlab-inspect
 $CR pr-comment <PR_OR_MR_URL> <--file FILE | --comment-text "..."> [--findings FILE] [--dry-run]  # alias: gitlab-comment
 $CR pr-approve-merge <PR_OR_MR_URL> [--file FILE | --lgtm | --comment-text "..."] --expect-sha <SHA>  # alias: gitlab-approve-merge
@@ -64,7 +64,7 @@ $CR verify-merge <PR_OR_MR_URL> --expect-sha <SHA> [--allow-deleted-source-branc
 
 # 3. Drafts, Tracker (ClickUp default, optional) & Ship
 $CR draft --kind <findings|review|re-review|approved> [--task ID] [--iid <IID>] [--round N] [--findings FILE]  # standalone .cr/ or tasks/
-$CR clickup-status <TASK_ID> [--no-sync] | $CR clickup-post <TASK_ID> --file FILE [--status "..."] [--findings FILE] [--attach FILES] [--dry-run]
+$CR tracker-status <TASK_ID> [--no-sync] | $CR tracker-post <TASK_ID> --file FILE [--status "..."] [--findings FILE] [--attach FILES] [--dry-run]  # aliases: clickup-*
 $CR ship <PR_OR_MR_URL> --channel <auto|pr|tracker|gitlab|clickup|both|none> [--pr-file FILE | --lgtm | --pr-comment-text "..."] [--task ID --tracker-file FILE --status "..."] [--findings FILE] --expect-sha <SHA> [--dry-run]
 ```
 
@@ -72,7 +72,7 @@ $CR ship <PR_OR_MR_URL> --channel <auto|pr|tracker|gitlab|clickup|both|none> [--
 
 1. **AC Alignment, Context & Machine Verify**:
    - **Problem Alignment First**: Read repo-local + workspace-parent `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` / `tasks/CONSTRAINTS.md` / `tasks/review-policy.json` (`.cr.json`), `<task_dir>/00_clickup_ticket.md` (when present), and matching stack lens(es) in [`platform_lenses.md`](references/platform_lenses.md) (applying `config/local.json` overrides). Verify first that the PR solves the ticket's Acceptance Criteria — if the approach misunderstands the requirement, stop line-by-line review and align on direction immediately.
-   - **Diff & Tier Confirmation**: Use `$CR review <URL> [URL2 ...]` and `$CR diff <URL> --no-fetch` instead of manual git/browser loops (for GitLab, fall back to `gitlab-login` or interactive browser login only if `AUTH_REQUIRED` persists after `gitlab-sync-chrome`), then re-confirm the risk tier from actual changed code.
+   - **Diff & Tier Confirmation**: Use `$CR review <URL> [URL2 ...]` and `$CR diff <URL> --no-fetch` instead of manual git/browser loops (for GitLab, fall back to `pr-login` (`gitlab-login`) or interactive browser login only if `AUTH_REQUIRED` persists after `pr-sync-chrome` (`gitlab-sync-chrome`)), then re-confirm the risk tier from actual changed code.
    - **Full-Read, Size & Criticality Gates**:
      - For `MEDIUM` / `CRITICAL`, inspect full modified files (`<=800` lines via parallel file reads; for `>800`-line files use outline/symbol search + ranged reads around hunks/callers) and `origin/<target>` siblings alongside `$CR diff` (never judge isolated `+/-` hunks alone).
      - **Context & Cache Hygiene**: one PR per session and fresh session (or compact/reset) for re-reviews after `>5m` idle (rehydrate from `mr<IID>_r<N>.findings.md` + `--since-sha` instead of reviving a bloated session); avoid mid-session model/mode switches (cache reset); never read skill script sources (`scripts/*.py` — use `$CR <cmd> -h`) or re-read unchanged files; cap raw git output (`--stat`, `$CR diff --max-lines`, path-scoped `git show`).
@@ -101,8 +101,8 @@ $CR ship <PR_OR_MR_URL> --channel <auto|pr|tracker|gitlab|clickup|both|none> [--
 
 ## Project & Channel Ops
 
-- **Channel Selection & De-Duplication**: Obey project-defined channel rules (e.g., `clickup-only` in `tasks/CONSTRAINTS.md`). When posting to `Both`, send full findings to GitLab and a compact summary + GitLab note link (`<= clickup_max_lines`) to ClickUp.
-- **Draft Economy**: Render channel drafts from `findings.md` once per round (no duplicate full text per channel); reuse finding IDs, and keep ClickUp as compact summary + GitLab link.
+- **Channel Selection & De-Duplication**: Obey project-defined channel rules (e.g., `clickup-only` in `tasks/CONSTRAINTS.md`). When posting to `Both`, send full findings to the PR/MR and a compact summary + PR/MR note link (`<= tracker_max_lines` / `clickup_max_lines`) to the tracker (ClickUp).
+- **Draft Economy**: Render channel drafts from `findings.md` once per round (no duplicate full text per channel); reuse finding IDs, and keep the tracker (ClickUp) as compact summary + PR/MR note link.
 - **Draft Consistency & Validation**: For `MEDIUM` / `CRITICAL`, render all drafts for a round in one consistent language (`review.comment_language`) from `mr<IID>_r<N>.findings.md` (`Verdict:` first, zero local paths) and validate via `--dry-run --findings`. For `LOW` Fast-Track (no `findings.md`), validate via plain `--dry-run` before requesting user approval.
 - **Scope & PM ET Discipline**: Keep PM ET notes (`--kind pm-et`) strictly scoped to genuine `spec-gap` additions — never request extra PM ET or budget to fix `dev-bug` defects or regressions.
 
@@ -113,3 +113,4 @@ $CR ship <PR_OR_MR_URL> --channel <auto|pr|tracker|gitlab|clickup|both|none> [--
 - [`references/comment_templates.md`](references/comment_templates.md) — Canonical `findings.md` SSOT workflow, channel de-duplication, Verdict-first Templates A–E, and 4-line finding shape.
 - [`resources/README.md`](resources/README.md) — Built-in stack `rule_packs/*.json`, SSOT `templates/*.md`, and `data/adversarial_probes.json`.
 - [`config/local.example.json`](config/local.example.json) — Machine-local paths, `forbidden_identity_terms`, and `review` knobs (`comment_language`, `security_profile`, `critical_path_patterns`, `targeted_gates`, `risk_rule_packs`, plus per-repo `.cr.json` / `tasks/review-policy.json`).
+- [`CODE_VERIFICATION_CHECKLIST.md`](CODE_VERIFICATION_CHECKLIST.md) — Standalone developer-facing checklist summarizing review criteria, CRITICAL security gates, and stack checks.

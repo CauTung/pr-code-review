@@ -15,6 +15,12 @@
 - **Provider & Tracker Decoupling (GitLab + ClickUp Defaults; GitHub, Bitbucket & Standalone Mode):**
   - Added [`scripts/pr_clients.py`](scripts/pr_clients.py) (`GitHubClient`, `BitbucketClient`, `build_pr_client()`) and `pr-inspect` / `pr-comment` / `pr-approve-merge` / `verify-merge` + `ship --channel auto|pr|tracker|both|none` (keeping `gitlab-*` and `clickup-*` as defaults/aliases).
   - Added `resolve_review_artifacts_dir()` (`.cr/pr_<IID>/` fallback when no `tasks/<TASK_ID>/` exists), `extract_issue_id()` (ClickUp default with Jira/Linear/GitHub fallback), `scaffold_standalone_draft()`, and `cr.py draft` so reviews, probes, `findings.md`, and drafts work 100% without ClickUp or `task-sync-tool`.
+- **Standalone Checklist & Cross-File Doc Sync:**
+  - Added [`CODE_VERIFICATION_CHECKLIST.md`](CODE_VERIFICATION_CHECKLIST.md) summarizing risk tiers, engineering pillars, `CRITICAL` security gates, stack checks, and re-review rules for developers.
+  - Synced [`AGENTS.md`](AGENTS.md), [`README.md`](README.md), [`SKILL.md`](SKILL.md), [`skill.json`](skill.json), [`references/comment_templates.md`](references/comment_templates.md), and [`resources/README.md`](resources/README.md) with multi-provider branch safety, standalone `.cr/` draft flows, and the new checklist.
+- **Provider-Agnostic Module Names & CLI Commands:**
+  - Renamed `scripts/gitlab_cdp.py` → [`scripts/pr_cdp.py`](scripts/pr_cdp.py) and `scripts/clickup_bridge.py` → [`scripts/tracker_bridge.py`](scripts/tracker_bridge.py) (adding `sync_tracker_task`, `inspect_tracker_task`, `validate_tracker_draft`, and `post_tracker_update` aliases in `tracker_bridge.py`).
+  - Added provider-agnostic primary CLI commands (`pr-login`, `pr-sync-chrome`, `tracker-status`, `tracker-draft`, `tracker-post`) in [`scripts/cr.py`](scripts/cr.py) while retaining `gitlab-*` and `clickup-*` as backward-compatible aliases; synced imports, tests, manifest, and docs.
 
 ## `v2.6.1` — `2026-12-16`
 

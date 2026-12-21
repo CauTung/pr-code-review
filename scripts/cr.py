@@ -3,13 +3,15 @@
 Unified Code Review Orchestrator CLI (`scripts/cr.py`).
 
 Time- and token-optimized review workflow across any OS, repository, and tech stack:
-- `review`               : 1-shot intake + ClickUp sync + parallel worktree quality verification (cuts startup to 1 turn)
+- `review`               : 1-shot intake + tracker sync + parallel worktree quality verification (cuts startup to 1 turn)
 - `diff`                 : Token-budgeted diff / Round-N delta viewer
-- `ship`                 : 1-shot post-approval closeout (SHA-locked GitLab merge w/ explicit uncheck of Delete source branch
-                           AND/OR ClickUp `task-sync` update via `--channel auto|gitlab|clickup|both|none`)
+- `audit`                : Whole-repo or path-scoped security audit without requiring an MR/PR URL
+- `ship`                 : 1-shot post-approval closeout (SHA-locked branch-preserving PR/MR merge
+                           AND/OR tracker update via `--channel auto|pr|tracker|gitlab|clickup|both|none`)
 - `intake` / `verify`    : Granular Phase 0 / Phase 1 commands when needed independently
-- `gitlab-*`             : Direct Token or batched headless Chrome raw CDP GitLab actions
-- `clickup-*`            : Native `/task-sync` bridge (status, optional draft scaffolding, pre-flight validation, post)
+- `draft`                : Scaffold findings or PR review drafts (standalone `.cr/` or `tasks/`)
+- `pr-*` (`gitlab-*`)    : Direct Token or batched headless Chrome raw CDP PR/MR actions (GitLab default, GitHub, Bitbucket)
+- `tracker-*` (`clickup-*`): Native `/task-sync` bridge (status, optional draft scaffolding, pre-flight validation, post)
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from clickup_bridge import (
+from tracker_bridge import (
     extract_design_and_preview_links,
     find_task_dir,
     inspect_clickup_task,
@@ -56,7 +58,7 @@ from findings import (
     render_verification_block,
     validate_findings,
 )
-from gitlab_cdp import (
+from pr_cdp import (
     GitLabAuthRequiredError,
     GitLabClient,
     GitLabSafetyLockError,
@@ -1528,14 +1530,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--json", action="store_true", help="Output pure JSON")
     p_au.set_defaults(func=cmd_audit)
 
-    # 6. gitlab-login & gitlab-sync-chrome
-    p_gl_login = sub.add_parser("gitlab-login", help="Open Chrome window to sign in to GitLab once")
-    p_gl_login.add_argument("--url", default=None, help="GitLab instance origin URL (auto-inferred from git remote/config if omitted)")
-    p_gl_login.set_defaults(func=cmd_gitlab_login)
+    # 6. pr-login & pr-sync-chrome (and legacy aliases gitlab-login, gitlab-sync-chrome)
+    for cmd_name in ("pr-login", "gitlab-login"):
+        p_gl_login = sub.add_parser(cmd_name, help="Open Chrome window to sign in to GitLab/PR provider once")
+        p_gl_login.add_argument("--url", default=None, help="GitLab instance origin URL (auto-inferred from git remote/config if omitted)")
+        p_gl_login.set_defaults(func=cmd_gitlab_login)
 
-    p_gl_sync = sub.add_parser("gitlab-sync-chrome", help="Sync GitLab session cookies from system Chrome profile")
-    p_gl_sync.add_argument("--profile", default=None, help="System Chrome profile folder name")
-    p_gl_sync.set_defaults(func=cmd_gitlab_sync_chrome)
+    for cmd_name in ("pr-sync-chrome", "gitlab-sync-chrome"):
+        p_gl_sync = sub.add_parser(cmd_name, help="Sync GitLab/PR session cookies from system Chrome profile")
+        p_gl_sync.add_argument("--profile", default=None, help="System Chrome profile folder name")
+        p_gl_sync.set_defaults(func=cmd_gitlab_sync_chrome)
 
     # 7. pr-inspect (and legacy alias gitlab-inspect)
     for cmd_name in ("pr-inspect", "gitlab-inspect"):
@@ -1614,48 +1618,51 @@ def build_parser() -> argparse.ArgumentParser:
     p_dr.add_argument("--overwrite", action="store_true", help="Overwrite existing draft file")
     p_dr.set_defaults(func=cmd_draft)
 
-    # 10. clickup-status
-    p_cu_st = sub.add_parser("clickup-status", help="Inspect ClickUp task status, salutations, budget & governance flags")
-    p_cu_st.add_argument("task_id", help="ClickUp Task ID")
-    p_cu_st.add_argument("--repo", help="Optional local repository path")
-    p_cu_st.add_argument("--no-sync", action="store_true", help="Read cached ticket without calling task_sync.py --update")
-    p_cu_st.set_defaults(func=cmd_clickup_status)
+    # 10. tracker-status (and legacy alias clickup-status)
+    for cmd_name in ("tracker-status", "clickup-status"):
+        p_cu_st = sub.add_parser(cmd_name, help="Inspect tracker/ClickUp task status, salutations, budget & governance flags")
+        p_cu_st.add_argument("task_id", help="Tracker / ClickUp Task ID")
+        p_cu_st.add_argument("--repo", help="Optional local repository path")
+        p_cu_st.add_argument("--no-sync", action="store_true", help="Read cached ticket without calling task_sync.py --update")
+        p_cu_st.set_defaults(func=cmd_clickup_status)
 
-    # 11. clickup-draft
-    p_cu_dr = sub.add_parser("clickup-draft", help="Optionally scaffold standardized review/changelog Markdown inside evidence/changelog/")
-    p_cu_dr.add_argument("task_id", help="ClickUp Task ID")
-    p_cu_dr.add_argument("--kind", required=True, choices=["findings", "review", "review-status", "re-review", "approved", "merged", "pm-et"])
-    p_cu_dr.add_argument("--repo", help="Optional local repository path")
-    p_cu_dr.add_argument("--iid", type=int, help="MR IID or PR number")
-    p_cu_dr.add_argument("--round", type=int, default=2, help="Re-review or findings round number (default: 2)")
-    p_cu_dr.add_argument("--mr-url", help="Full MR/PR URL")
-    p_cu_dr.add_argument("--source", help="Source branch name")
-    p_cu_dr.add_argument("--target", help="Target branch name")
-    p_cu_dr.add_argument("--sha", help="Reviewed or merged short commit SHA")
-    p_cu_dr.add_argument("--checks", help="Summary of automated quality gates passed")
-    p_cu_dr.add_argument("--scope", action="append", help="Bullet line(s) for Scope / resolved items")
-    p_cu_dr.add_argument("--focus", action="append", help="Bullet line(s) for Review focus")
-    p_cu_dr.add_argument("--note", action="append", help="Bullet line(s) for follow-up / pre-release notes")
-    p_cu_dr.add_argument("--pm", help="PM name or handle for pm-et draft")
-    p_cu_dr.add_argument("--hours", help="Extra hours requested for spec gap (e.g. '1.5h FE')")
-    p_cu_dr.add_argument("--findings", help="Canonical mr<IID>_r<N>.findings.md file to render draft from")
-    p_cu_dr.add_argument("--note-url", help="GitLab MR note URL for ClickUp de-duplication summary")
-    p_cu_dr.add_argument("--runtime", help="Runtime verification line (VERIFIED (...) | NOT VERIFIED (...) | N/A)")
-    p_cu_dr.add_argument("--language", help="Comment language override (e.g. vi, en)")
-    p_cu_dr.add_argument("--verdict", help="Explicit verdict override")
-    p_cu_dr.add_argument("--overwrite", action="store_true", help="Overwrite existing draft file")
-    p_cu_dr.set_defaults(func=cmd_clickup_draft)
+    # 11. tracker-draft (and legacy alias clickup-draft)
+    for cmd_name in ("tracker-draft", "clickup-draft"):
+        p_cu_dr = sub.add_parser(cmd_name, help="Optionally scaffold standardized review/changelog Markdown inside evidence/changelog/")
+        p_cu_dr.add_argument("task_id", help="Tracker / ClickUp Task ID")
+        p_cu_dr.add_argument("--kind", required=True, choices=["findings", "review", "review-status", "re-review", "approved", "merged", "pm-et"])
+        p_cu_dr.add_argument("--repo", help="Optional local repository path")
+        p_cu_dr.add_argument("--iid", type=int, help="MR IID or PR number")
+        p_cu_dr.add_argument("--round", type=int, default=2, help="Re-review or findings round number (default: 2)")
+        p_cu_dr.add_argument("--mr-url", help="Full MR/PR URL")
+        p_cu_dr.add_argument("--source", help="Source branch name")
+        p_cu_dr.add_argument("--target", help="Target branch name")
+        p_cu_dr.add_argument("--sha", help="Reviewed or merged short commit SHA")
+        p_cu_dr.add_argument("--checks", help="Summary of automated quality gates passed")
+        p_cu_dr.add_argument("--scope", action="append", help="Bullet line(s) for Scope / resolved items")
+        p_cu_dr.add_argument("--focus", action="append", help="Bullet line(s) for Review focus")
+        p_cu_dr.add_argument("--note", action="append", help="Bullet line(s) for follow-up / pre-release notes")
+        p_cu_dr.add_argument("--pm", help="PM name or handle for pm-et draft")
+        p_cu_dr.add_argument("--hours", help="Extra hours requested for spec gap (e.g. '1.5h FE')")
+        p_cu_dr.add_argument("--findings", help="Canonical mr<IID>_r<N>.findings.md file to render draft from")
+        p_cu_dr.add_argument("--note-url", help="PR/MR note URL for tracker de-duplication summary")
+        p_cu_dr.add_argument("--runtime", help="Runtime verification line (VERIFIED (...) | NOT VERIFIED (...) | N/A)")
+        p_cu_dr.add_argument("--language", help="Comment language override (e.g. vi, en)")
+        p_cu_dr.add_argument("--verdict", help="Explicit verdict override")
+        p_cu_dr.add_argument("--overwrite", action="store_true", help="Overwrite existing draft file")
+        p_cu_dr.set_defaults(func=cmd_clickup_draft)
 
-    # 12. clickup-post
-    p_cu_po = sub.add_parser("clickup-post", help="Validate draft against KPI/path rules and execute task_sync.py")
-    p_cu_po.add_argument("task_id", help="ClickUp Task ID")
-    p_cu_po.add_argument("--file", required=True, help="Path to approved Markdown file inside tasks/<ID>/evidence/changelog/")
-    p_cu_po.add_argument("--status", help="Target ClickUp status (e.g. 'internal reviewed/merged')")
-    p_cu_po.add_argument("--attach", help="Comma-separated attachment file paths to upload via task_sync.py --attach")
-    p_cu_po.add_argument("--findings", help="Canonical mr<IID>_r<N>.findings.md file to validate draft against")
-    p_cu_po.add_argument("--repo", help="Optional local repository path")
-    p_cu_po.add_argument("--dry-run", action="store_true", help="Validate draft and sequence rules without posting")
-    p_cu_po.set_defaults(func=cmd_clickup_post)
+    # 12. tracker-post (and legacy alias clickup-post)
+    for cmd_name in ("tracker-post", "clickup-post"):
+        p_cu_po = sub.add_parser(cmd_name, help="Validate draft against KPI/path rules and execute task_sync.py")
+        p_cu_po.add_argument("task_id", help="Tracker / ClickUp Task ID")
+        p_cu_po.add_argument("--file", required=True, help="Path to approved Markdown file inside tasks/<ID>/evidence/changelog/")
+        p_cu_po.add_argument("--status", help="Target tracker/ClickUp status (e.g. 'internal reviewed/merged')")
+        p_cu_po.add_argument("--attach", help="Comma-separated attachment file paths to upload via task_sync.py --attach")
+        p_cu_po.add_argument("--findings", help="Canonical mr<IID>_r<N>.findings.md file to validate draft against")
+        p_cu_po.add_argument("--repo", help="Optional local repository path")
+        p_cu_po.add_argument("--dry-run", action="store_true", help="Validate draft and sequence rules without posting")
+        p_cu_po.set_defaults(func=cmd_clickup_post)
 
     return p
 

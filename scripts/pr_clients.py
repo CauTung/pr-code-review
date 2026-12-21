@@ -2,7 +2,7 @@
 """
 Multi-Provider Pull Request / Merge Request Client (`scripts/pr_clients.py`).
 
-Keeps GitLab (`GitLabClient` in `scripts/gitlab_cdp.py`) as the default provider while
+Keeps GitLab (`GitLabClient` in `scripts/pr_cdp.py`) as the default provider while
 providing uniform inspect, deduplicated comment, SHA-locked approve+merge (preserving
 source branch by default), and post-merge verification for:
 - GitHub (`GITHUB_TOKEN` / `GH_TOKEN` / `<credentials_dir>/github/*`, or `gh` CLI fallback)
@@ -28,7 +28,7 @@ import urllib.request
 
 from env_paths import resolve_credentials_dir
 from findings import mask_secrets
-from gitlab_cdp import (
+from pr_cdp import (
     GitLabAuthRequiredError,
     GitLabClient,
     GitLabSafetyLockError,

@@ -34,7 +34,7 @@ SCRIPTS_DIR = SKILL_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from clickup_bridge import (
+from tracker_bridge import (
     extract_design_and_preview_links,
     resolve_member_salutation,
     scaffold_changelog_draft,
@@ -84,7 +84,7 @@ from findings import (
     select_adversarial_probes,
     validate_findings,
 )
-from gitlab_cdp import GitLabClient, GitLabSafetyLockError, RawCDPSession, stop_review_chrome_daemon, validate_markdown_draft_file
+from pr_cdp import GitLabClient, GitLabSafetyLockError, RawCDPSession, stop_review_chrome_daemon, validate_markdown_draft_file
 from pr_clients import BitbucketClient, GitHubClient, PRSafetyLockError, build_pr_client
 from repo_resolver import (
     detect_repo_stack,
@@ -841,8 +841,8 @@ class TestV220Enhancements(unittest.TestCase):
                 '{"status": "internal code review/merge", "assignee": "Alice Nguyen (alicen), Bob Reviewer"}',
                 encoding="utf-8",
             )
-            with patch("clickup_bridge.find_task_dir", return_value=task_dir), patch(
-                "clickup_bridge.load_task_sync_config", return_value=cfg
+            with patch("tracker_bridge.find_task_dir", return_value=task_dir), patch(
+                "tracker_bridge.load_task_sync_config", return_value=cfg
             ):
                 draft = scaffold_changelog_draft(
                     "86eq7k2m9",
@@ -1116,8 +1116,8 @@ class TestV23ReviewLifecycleAndGuards(unittest.TestCase):
                 "- Location: `src/card.tsx:12`\n- Scenario: XSS on quote\n- Fix: escape output\n- Status: open\n",
                 encoding="utf-8",
             )
-            with patch("clickup_bridge.find_task_dir", return_value=t_dir), patch(
-                "clickup_bridge.load_task_sync_config", return_value=cfg
+            with patch("tracker_bridge.find_task_dir", return_value=t_dir), patch(
+                "tracker_bridge.load_task_sync_config", return_value=cfg
             ):
                 draft = scaffold_changelog_draft(
                     "86eq7k2m9",
@@ -1442,8 +1442,8 @@ class TestV23ReviewLifecycleAndGuards(unittest.TestCase):
                 '{"status": "internal code review/merge", "assignee": "Dev One (dev1)"}',
                 encoding="utf-8",
             )
-            with patch("clickup_bridge.find_task_dir", return_value=t_dir), patch(
-                "clickup_bridge.load_task_sync_config", return_value=cfg
+            with patch("tracker_bridge.find_task_dir", return_value=t_dir), patch(
+                "tracker_bridge.load_task_sync_config", return_value=cfg
             ):
                 for kind in ("findings", "review", "review-status", "re-review", "approved", "merged", "pm-et"):
                     out = scaffold_changelog_draft(
@@ -2775,11 +2775,11 @@ class TestV261AsyncAndPerfHardening(unittest.TestCase):
         try:
             state_f = tmp_prof / ".chrome_daemon.json"
             state_f.write_text(json.dumps({"pid": 4242, "port": 9222}), encoding="utf-8")
-            with patch("gitlab_cdp.PROFILE_DIR", tmp_prof), patch("gitlab_cdp.DAEMON_STATE_FILE", state_f), patch(
-                "gitlab_cdp.sys.platform", "win32"
-            ), patch("gitlab_cdp._pid_owns_our_profile", return_value=True), patch(
-                "gitlab_cdp.subprocess.run"
-            ) as mock_run, patch("gitlab_cdp.os.kill") as mock_kill:
+            with patch("pr_cdp.PROFILE_DIR", tmp_prof), patch("pr_cdp.DAEMON_STATE_FILE", state_f), patch(
+                "pr_cdp.sys.platform", "win32"
+            ), patch("pr_cdp._pid_owns_our_profile", return_value=True), patch(
+                "pr_cdp.subprocess.run"
+            ) as mock_run, patch("pr_cdp.os.kill") as mock_kill:
                 stop_review_chrome_daemon()
                 mock_kill.assert_not_called()
                 mock_run.assert_called_once()
@@ -2904,7 +2904,7 @@ class TestMultiAgentPortability(unittest.TestCase):
                 self.assertNotIn(antigravity_only, text, f"Agent-specific token '{antigravity_only}' found in {doc.name}")
 
     def test_status_exempt_markers_are_config_driven_without_hardcoding(self):
-        from clickup_bridge import _resolve_mr_dedicate_markers
+        from tracker_bridge import _resolve_mr_dedicate_markers
 
         self.assertEqual(_resolve_mr_dedicate_markers({}, {}), [])
         with patch.dict(os.environ, {"CR_MR_DEDICATE_MARKERS": "[EXTERNAL_TRACKER], mirror-only"}, clear=False):
@@ -3274,6 +3274,30 @@ class TestProviderAndTrackerDecoupling(unittest.TestCase):
             "comment": {"deduplicated": False, "note_url": "https://github.com/acme-org/web-app/pull/55#issuecomment-1"},
         }
         return gh
+
+    def test_provider_agnostic_module_names_and_cli_aliases(self):
+        import cr as cr_cli
+
+        script_names = {p.name for p in SCRIPTS_DIR.glob("*.py")}
+        self.assertIn("pr_cdp.py", script_names)
+        self.assertIn("tracker_bridge.py", script_names)
+        self.assertEqual([n for n in script_names if n.startswith(("gitlab_", "clickup_"))], [])
+
+        parser = cr_cli.build_parser()
+        for argv in (
+            ["pr-login"],
+            ["gitlab-login"],
+            ["pr-sync-chrome"],
+            ["gitlab-sync-chrome"],
+            ["tracker-status", "TASK123"],
+            ["clickup-status", "TASK123"],
+            ["tracker-draft", "TASK123", "--kind", "findings"],
+            ["clickup-draft", "TASK123", "--kind", "findings"],
+            ["tracker-post", "TASK123", "--file", "draft.md"],
+            ["clickup-post", "TASK123", "--file", "draft.md"],
+        ):
+            args = parser.parse_args(argv)
+            self.assertTrue(callable(args.func), f"Missing handler for {argv}")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Deterministic Zero-LLM GitLab Client (`scripts/gitlab_cdp.py`).
+Deterministic Zero-LLM PR Browser CDP & GitLab Client (`scripts/pr_cdp.py`).
 
 Dual-Transport Architecture:
 1. Direct GitLab REST API v4 (`PRIVATE-TOKEN`) if `GITLAB_TOKEN` env var or

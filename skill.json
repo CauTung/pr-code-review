@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft-07/schema#",
   "name": "pr-code-review",
   "version": "2.6.1",
-  "description": "Portable, stack-agnostic Lead PR/MR code review orchestrator with 1-shot parallel worktree verification, batched headless CDP GitLab automation, explicit uncheck of Delete source branch, optional multi-channel commenting, and ClickUp task-sync governance.",
+  "description": "Portable, multi-stack Lead PR/MR code review orchestrator (GitLab default + GitHub/Bitbucket) with 1-shot parallel worktree verification, whole-repo security audit, SHA-locked branch-preserving merges, multi-channel commenting, and optional ClickUp task-sync or standalone .cr/ mode.",
   "author": "Antigravity Engineering",
   "license": "MIT",
   "environment": {
@@ -23,9 +23,9 @@
     {
       "name": "cr",
       "entrypoint": "scripts/cr.py",
-      "description": "Unified CLI orchestrator wrapping 1-shot review, token-budgeted diff, 1-shot ship (GitLab/GitHub/Bitbucket PR + optional ClickUp/tracker channels), intake, verify, audit, draft, pr-*, gitlab-*, and clickup-*.",
+      "description": "Unified CLI orchestrator wrapping 1-shot review, token-budgeted diff, 1-shot ship (GitLab/GitHub/Bitbucket PR + optional ClickUp/tracker channels), intake, verify, audit, draft, pr-* (aliases gitlab-*), and tracker-* (aliases clickup-*).",
       "args": [
-        "<review|diff|audit|ship|intake|verify|draft|pr-inspect|pr-comment|pr-approve-merge|verify-merge|gitlab-login|gitlab-sync-chrome|gitlab-inspect|gitlab-comment|gitlab-approve-merge|clickup-status|clickup-draft|clickup-post>",
+        "<review|diff|audit|ship|intake|verify|draft|pr-login|pr-sync-chrome|pr-inspect|pr-comment|pr-approve-merge|verify-merge|tracker-status|tracker-draft|tracker-post|gitlab-login|gitlab-sync-chrome|gitlab-inspect|gitlab-comment|gitlab-approve-merge|clickup-status|clickup-draft|clickup-post>",
         "[TARGET]",
         "[OPTIONS]"
       ]
@@ -45,7 +45,7 @@
     {
       "name": "repo_resolver",
       "entrypoint": "scripts/repo_resolver.py",
-      "description": "Parses GitLab/GitHub/Bitbucket PR/MR URLs, resolves local repositories via git remotes, and deterministically extracts ClickUp Task IDs.",
+      "description": "Parses GitLab/GitHub/Bitbucket PR/MR URLs, resolves local repositories via git remotes, and deterministically extracts issue/task IDs (ClickUp default, plus Jira/Linear/GitHub).",
       "args": []
     },
     {
@@ -63,12 +63,12 @@
     {
       "name": "worktree_verify",
       "entrypoint": "scripts/worktree_verify.py",
-      "description": "Parallel isolated detached-worktree mergeability, blacklist/secret/identity scan, token-budgeted diffing, and stack-auto-discovered quality gate runner.",
+      "description": "Parallel isolated detached-worktree mergeability, blacklist/secret/identity scan, token-budgeted diffing, whole-repo security audit, multi-stack quality gate discovery, and dependency CVE scanning (run_dependency_audit).",
       "args": []
     },
     {
-      "name": "gitlab_cdp",
-      "entrypoint": "scripts/gitlab_cdp.py",
+      "name": "pr_cdp",
+      "entrypoint": "scripts/pr_cdp.py",
       "description": "Dual-transport GitLab REST API v4 + batched headless Chrome raw WebSocket CDP client with explicit pre-merge unchecking of Delete source branch, SHA lock, and optional comment deduplication.",
       "args": []
     },
@@ -79,9 +79,9 @@
       "args": []
     },
     {
-      "name": "clickup_bridge",
-      "entrypoint": "scripts/clickup_bridge.py",
-      "description": "Portable bridge to task-sync-tool enforcing ClickUp Sequential Status Flow, policy-based status exemption, optional member salutations, and zero-local-path validation.",
+      "name": "tracker_bridge",
+      "entrypoint": "scripts/tracker_bridge.py",
+      "description": "Portable bridge to task-sync-tool enforcing ClickUp Sequential Status Flow, policy-based status exemption, optional member salutations, zero-local-path validation, and standalone .cr/ draft fallback (scaffold_standalone_draft / resolve_review_artifacts_dir).",
       "args": []
     }
   ]

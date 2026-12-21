@@ -28,10 +28,10 @@ Portable, stack-agnostic Senior Tech Lead PR/MR code review & merge skill powere
 2. Authenticate your PR provider once (GitLab + ClickUp are defaults; GitHub, Bitbucket, and standalone/no-tracker mode work out of the box):
    - **GitLab *(Default)***:
      ```bash
-     python3 scripts/cr.py gitlab-sync-chrome
-     python3 scripts/cr.py gitlab-login --url https://gitlab.com
+     python3 scripts/cr.py pr-sync-chrome  # alias: gitlab-sync-chrome
+     python3 scripts/cr.py pr-login --url https://gitlab.com  # alias: gitlab-login
      ```
-     *(Or set `GITLAB_TOKEN` / `<credentials_dir>/gitlab/*`. `gitlab-sync-chrome` works best on Linux; on Windows/macOS prefer `gitlab-login` or `GITLAB_TOKEN`.)*
+     *(Or set `GITLAB_TOKEN` / `<credentials_dir>/gitlab/*`. `pr-sync-chrome` works best on Linux; on Windows/macOS prefer `pr-login` or `GITLAB_TOKEN`.)*
    - **GitHub**: Authenticate `gh auth login` or set `GITHUB_TOKEN` / `GH_TOKEN` / `<credentials_dir>/github/*`.
    - **Bitbucket**: Set `BITBUCKET_TOKEN` (or `BITBUCKET_USERNAME` + `BITBUCKET_APP_PASSWORD`) or `<credentials_dir>/bitbucket/*`.
    - **No ClickUp / Standalone Tracker**: When no `tasks/<TASK_ID>/` folder exists (or `default_tracker: "none"`), findings, drafts, and `.probes/` are automatically stored in gitignored `.cr/pr_<IID>/` (override via `CR_ARTIFACTS_DIR` or `artifacts_dir`).
@@ -59,12 +59,13 @@ python3 scripts/cr.py verify-merge <PR_OR_MR_URL> --expect-sha <SHA>
 - [`SKILL.md`](SKILL.md) — Core review workflow, hard gates, and CLI reference
 - [`skill.json`](skill.json) — Skill manifest and tool definitions
 - [`AGENTS.md`](AGENTS.md) — Contributor guidelines, invariants, and verification commands
+- [`CODE_VERIFICATION_CHECKLIST.md`](CODE_VERIFICATION_CHECKLIST.md) — Standalone developer-facing code verification checklist
 - [`CHANGELOG.md`](CHANGELOG.md) — Release history
 - [`LICENSE`](LICENSE) — MIT License
 - [`config/local.example.json`](config/local.example.json) — Template for optional local overrides (`config/local.json`)
 - `references/` — [`platform_lenses.md`](references/platform_lenses.md), [`review_checklist.md`](references/review_checklist.md), [`comment_templates.md`](references/comment_templates.md)
 - `resources/` — [`README.md`](resources/README.md), `rule_packs/*.json`, `templates/*.md`, `data/adversarial_probes.json`
-- `scripts/` — `cr.py`, `findings.py`, `env_paths.py`, `repo_resolver.py`, `context_radar.py`, `diff_risk_audit.py`, `worktree_verify.py`, `gitlab_cdp.py`, `pr_clients.py`, `clickup_bridge.py`
+- `scripts/` — `cr.py`, `findings.py`, `env_paths.py`, `repo_resolver.py`, `context_radar.py`, `diff_risk_audit.py`, `worktree_verify.py`, `pr_cdp.py`, `pr_clients.py`, `tracker_bridge.py`
 - `tests/` — [`test_cr.py`](tests/test_cr.py) unit & integration suite
 
 ## Run Unit Tests
